@@ -5,7 +5,10 @@ name: Windows build (personal fork)
 # branch ("version/source commit mismatch" in nightly-signing-tests.ps1) after the build had succeeded
 # and so skipped the artifact upload. Run it by hand: Actions >
 # Windows build (personal fork) > Run workflow > choose the branch. No secrets.
+# A manual run needs the file on the default branch; a push to the fix branch builds it from the branch.
 on:
+  push:
+    branches: [hdr-gpu-export]
   workflow_dispatch:
 
 permissions:

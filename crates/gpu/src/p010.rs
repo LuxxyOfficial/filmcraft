@@ -105,7 +105,7 @@ impl P010Stage {
         P010Stage { bgl, luma, chroma, uniforms, targets: None }
     }
 
-    fn targets(&mut self, device: &wgpu::Device, w: u32, h: u32) -> &Targets {
+    fn ensure_targets(&mut self, device: &wgpu::Device, w: u32, h: u32) {
         if self.targets.as_ref().is_none_or(|t| t.size != (w, h)) {
             let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
             let texture = |label, width, height, format| {
@@ -140,8 +140,6 @@ impl P010Stage {
                 c_buf: buffer("p010-chroma-readback", u64::from(pitch(cw * 4)) * u64::from(ch)),
             });
         }
-        // set above
-        self.targets.as_ref().expect("targets were just created")
     }
 }
 
@@ -192,7 +190,7 @@ impl GpuCompositor {
             ],
         });
         let (cw, ch) = (w.div_ceil(2), h.div_ceil(2));
-        stage.targets(&self.device, w, h);
+        stage.ensure_targets(&self.device, w, h);
         let stage = self.p010.as_ref()?;
         let tg = stage.targets.as_ref()?;
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-hdr-p010") });

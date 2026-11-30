@@ -277,7 +277,7 @@ fn gpu_chain<'a>(project: &Project, item: &'a TrackItem, opts: RenderOptions) ->
 pub fn plan_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOptions, caps: DeviceCaps, sources: &dyn SourceProvider) -> FramePlan {
     let Some(seq) = project.sequence(seq_id) else { return FramePlan::Image(crate::Image::new(1, 1)) };
     let (w, h) = output_size(seq, opts.scale);
-    if whole_frame_on_cpu(project, seq, t, opts.scale, caps) {
+    if whole_frame_on_cpu(project, seq, t, opts, caps) {
         return FramePlan::Image(crate::render_sequence(project, seq_id, t, opts, sources));
     }
     let mut layers = PlanStack::default();
@@ -305,14 +305,37 @@ pub fn plan_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOption
 /// a device that runs `caps`. A GPU renderer gains nothing on such a frame, so a caller with only a
 /// few of them (the export's pool) can render it on the CPU without taking one.
 pub fn is_cpu_frame(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOptions, caps: DeviceCaps) -> bool {
-    project.sequence(seq_id).is_none_or(|seq| whole_frame_on_cpu(project, seq, t, opts.scale, caps))
+    project.sequence(seq_id).is_none_or(|seq| whole_frame_on_cpu(project, seq, t, opts, caps))
 }
 
 /// The frames [`plan_frame`] does not plan: an HDR / wide-gamut sequence composites and converts
-/// on the CPU, and so does a frame with an adjustment layer the device (`caps`) can't run or a
-/// complex transition anywhere at `t` (whole-frame fallback).
-fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, scale: f32, caps: DeviceCaps) -> bool {
-    !seq.settings.color.is_plain() || !layered_at(project, seq, t, scale, caps)
+/// on the CPU, except for the export frames [`hdr_export_frame`] describes, and so does a frame
+/// with an adjustment layer the device (`caps`) can't run or a complex transition anywhere at `t`
+/// (whole-frame fallback).
+fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions, caps: DeviceCaps) -> bool {
+    !(seq.settings.color.is_plain() || hdr_export_frame(project, seq, t, opts)) || !layered_at(project, seq, t, opts.scale, caps)
+}
+
+/// An export frame of an HDR or wide-gamut sequence that the compositor can draw: the frame is
+/// wanted in the working space (`working_output`, which is what an export asks for and the
+/// monitors do not: they need the working → display transform, which stays on the CPU), and every
+/// enabled video track shows nothing but a plain media clip, with no standard effect, mask,
+/// transition, adjustment layer, nested sequence, graphic, caption or blend mode but Normal. The
+/// clips' input transforms run in the shader ([`crate::colorman::gpu_input`]); a clip whose media
+/// the shader does not convert (log, RGB stills) is still decoded into the working space on the
+/// CPU, as the reference renderer does. Anything else keeps the whole frame on the CPU, as before.
+fn hdr_export_frame(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions) -> bool {
+    opts.working_output
+        && opts.depth == 0
+        && !opts.captions
+        && seq.video_tracks.iter().filter(|tr| tr.enabled).all(|tr| {
+            !tr.transitions.iter().any(|x| x.range().contains(t))
+                && tr.item_at(t).filter(|i| i.enabled).is_none_or(|i| {
+                    project.item(i.item).is_some_and(|p| matches!(p.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }))
+                        && gpu_chain(project, i, opts).is_some_and(|chain| chain.is_empty())
+                        && crate::opacity_blend(i, i.effect_time_at(t)).1 == Blend::Normal
+                })
+        })
 }
 
 fn is_adjustment(project: &Project, it: &TrackItem) -> bool {

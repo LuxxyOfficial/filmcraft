@@ -369,3 +369,58 @@ fn hdr_media_is_planned_for_the_gpu_with_its_colour_management() {
         assert!(max < 1e-4, "{name}: plan differs from the reference by {max}");
     }
 }
+
+/// In an HDR sequence an export frame (working-space output) of plain media is planned for the GPU
+/// with its clips' colour management, and the plan renders what the reference renderer does, in
+/// working units that reach far above 1.0 for PQ highlights. The frames the compositor must not
+/// take stay on the CPU: the monitors' (they need the working → display transform), and those with
+/// an effect, a blend mode other than Normal or captions.
+#[test]
+fn hdr_sequence_export_frames_are_planned_for_the_gpu() {
+    use filmcraft_color::{ColorInfo, ColorPipeline, Matrix, Primaries, Range, Transfer, WorkingSpace};
+    let hdr = |transfer| ColorInfo { matrix: Matrix::Bt2020Ncl, transfer, primaries: Primaries::Bt2020, range: Range::Limited };
+    let export = RenderOptions { working_output: true, ..Default::default() };
+    let hdr_scene = |specs: &[Spec], working| {
+        let (mut p, seq, map) = scene(specs);
+        p.sequence_mut(seq).expect("sequence").settings.color = ColorPipeline { working, ..ColorPipeline::REC709 };
+        (p, seq, map)
+    };
+    let mut brightest = 0f32;
+    for working in [WorkingSpace::Rec2100Pq, WorkingSpace::Rec2100Hlg] {
+        for (name, color) in [("PQ", hdr(Transfer::Pq)), ("HLG", hdr(Transfer::Hlg)), ("Rec. 709", ColorInfo::REC709)] {
+            let f = Arc::new(VideoFrame { color, ..(*camera(W, H)).clone() });
+            let label = format!("{working:?} / {name}");
+            let (p, seq, map) = hdr_scene(&[Spec::new(f.clone()), Spec::new(f)], working);
+            let plan = plan::plan_frame(&p, seq, Tick::ZERO, export, plan::DeviceCaps::ALL, &map);
+            let plan::FramePlan::Layers { layers, .. } = &plan else { panic!("{label}: not a layer plan") };
+            assert_eq!(layers.len(), 2, "{label}");
+            for l in layers {
+                assert!(matches!(l.frame.data, PixelData::Yuv8 { .. }), "{label}: converted on the CPU");
+                assert!(l.input.is_some(), "{label}: no colour management for the GPU");
+            }
+            assert!(!plan::is_cpu_frame(&p, seq, Tick::ZERO, export, plan::DeviceCaps::ALL), "{label}");
+            let reference = render_sequence(&p, seq, Tick::ZERO, export, &map);
+            let got = plan::execute_cpu(&plan);
+            assert_eq!(got.px.len(), reference.px.len(), "{label}");
+            let worst = got.px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs() / b.abs().max(1.0)).fold(0f32, f32::max);
+            assert!(worst < 1e-4, "{label}: the plan differs from the reference by {worst} (relative)");
+            brightest = brightest.max(reference.px.iter().copied().fold(0.0, f32::max));
+        }
+    }
+    assert!(brightest > 2.0, "the pictures never left SDR range ({brightest}), so the HDR path was not exercised");
+
+    let (p, seq, map) = hdr_scene(&[Spec::new(Arc::new(VideoFrame { color: hdr(Transfer::Pq), ..(*camera(W, H)).clone() }))], WorkingSpace::Rec2100Pq);
+    let caps = plan::DeviceCaps::ALL;
+    assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, RenderOptions::default(), caps), "monitors keep the CPU renderer");
+    assert!(matches!(plan::plan_frame(&p, seq, Tick::ZERO, RenderOptions::default(), caps, &map), plan::FramePlan::Image(_)));
+    assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, RenderOptions { captions: true, ..export }, caps), "captions stay on the CPU");
+    let nested = RenderOptions { depth: 1, ..export };
+    assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, nested, caps), "nested renders stay on the CPU");
+
+    for (label, spec) in
+        [("an effect", Spec { effect: Some("brightness_contrast"), ..Spec::new(camera(W, H)) }), ("a blend mode", Spec { blend: 5, ..Spec::new(camera(W, H)) })]
+    {
+        let (p, seq, _) = hdr_scene(&[Spec::new(camera(W, H)), spec], WorkingSpace::Rec2100Pq);
+        assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, export, caps), "{label} keeps the frame on the CPU renderer");
+    }
+}

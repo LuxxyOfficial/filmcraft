@@ -604,6 +604,56 @@ fn hdr_input_gpu_matches_cpu() {
     }
 }
 
+/// HDR and wide-gamut Y'CbCr on an HDR sequence (PQ or HLG working space), read back in working
+/// units as an export does: the shader's input stage and the float accumulator keep what the CPU
+/// computes from the same `InputTransform`, for values far above 1.0 (the top PQ code is 49 working
+/// units, 10 000 cd/m²) and down in the shadows. The tolerance, 0.2 % of the value plus a floor of
+/// 0.04 cd/m², is a quarter of one 10-bit PQ code step in the midtones.
+#[test]
+fn hdr_working_space_export_gpu_matches_cpu() {
+    use filmcraft_color::{ColorInfo, ColorPipeline, ColorSpace, InputTransform, Matrix, Primaries, Transfer, WorkingSpace};
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    // a 10-bit luma ramp (to the top code) under neutral, saturated and extreme chroma, 4:4:4
+    let (w, h) = (256u32, 6u32);
+    let chroma = [(512, 512), (300, 760), (760, 300), (64, 512), (960, 960), (512, 64)];
+    let y: Vec<u16> = (0..h).flat_map(|_| (0..w).map(|x| (64 + x * 876 / 255) as u16)).collect();
+    let cb: Vec<u16> = (0..h).flat_map(|r| std::iter::repeat_n(chroma[r as usize].0, w as usize)).collect();
+    let cr: Vec<u16> = (0..h).flat_map(|r| std::iter::repeat_n(chroma[r as usize].1, w as usize)).collect();
+    let data = PixelData::Yuv16 { planes: [Arc::new(y), Arc::new(cb), Arc::new(cr)], chroma: Chroma::C444, bits: 10, alpha: None };
+    let hdr = |transfer| ColorInfo { matrix: Matrix::Bt2020Ncl, transfer, primaries: Primaries::Bt2020, range: Range::Limited };
+    let cases = [
+        ("PQ", hdr(Transfer::Pq)),
+        ("HLG", hdr(Transfer::Hlg)),
+        ("BT.2020 SDR", ColorInfo { primaries: Primaries::Bt2020, ..ColorInfo::REC709 }),
+        ("Rec. 709", ColorInfo::REC709),
+    ];
+    let mut brightest = 0f32;
+    for working in [WorkingSpace::Rec2100Pq, WorkingSpace::Rec2100Hlg] {
+        let pipe = ColorPipeline { working, wide_gamut: false, auto_tone_map: true };
+        for (name, color) in cases {
+            let frame = Arc::new(VideoFrame { width: w, height: h, data: data.clone(), color, par: (1, 1), pts: Default::default() });
+            let t = Arc::new(InputTransform::new(ColorSpace::from_info(&color), color.range, &pipe, None));
+            assert!(t.gpu_params().is_some(), "{working:?} / {name}");
+            let layer = PlanLayer { input: Some(t), ..PlanLayer::new(frame, Affine::IDENTITY, 1.0, Blend::Normal) };
+            let plan = FramePlan::Layers { width: w as usize, height: h as usize, layers: vec![layer] };
+            let cpu = execute_cpu(&plan);
+            let prep = prepare_with(&plan, c.uploads_raw_16bit());
+            let (gw, gh, gpu) = c.render_export_prepared(&plan, Some(&prep)).expect("readback");
+            assert_eq!((gw as usize, gh as usize, gpu.len()), (cpu.w, cpu.h, cpu.px.len()), "{working:?} / {name}");
+            let worst = cpu.px.iter().zip(&gpu).map(|(a, b)| (a - b).abs() - (2e-3 * a.abs() + 2e-4)).fold(f32::MIN, f32::max);
+            let off = cpu.px.iter().zip(&gpu).map(|(a, b)| (a - b).abs() / a.abs().max(1.0)).fold(0f32, f32::max);
+            eprintln!("{working:?} / {name}: largest relative difference {off:.2e}");
+            assert!(worst <= 0.0, "{working:?} / {name}: the GPU differs from the CPU by more than the tolerance (largest relative difference {off})");
+            brightest = brightest.max(cpu.px.iter().copied().fold(0.0, f32::max));
+        }
+    }
+    assert!(brightest > 20.0, "the ramp never reached HDR highlights ({brightest})");
+}
+
 #[test]
 fn gpu_adjustment_step_matches_cpu_between_layers() {
     use filmcraft_project::ParamValue;

@@ -655,6 +655,78 @@ fn hdr_working_space_export_gpu_matches_cpu() {
 }
 
 #[test]
+fn hdr_p010_readback_matches_cpu_conversion() {
+    use filmcraft_color::{ColorPipeline, OutputTransform, WorkingSpace};
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    // odd sizes (a one-pixel chroma edge on both axes); working-unit light from black to well past
+    // the PQ top, saturated colours, and a few values no picture should hold
+    let (w, h) = (131usize, 67usize);
+    let px: Vec<f32> = (0..w * h)
+        .flat_map(|i| {
+            let (x, y) = (i % w, i / w);
+            let l = 1e-4 * (x as f32 / (w - 1) as f32 * 11.0).exp2().powi(2) * 3.0;
+            let mix = y as f32 / (h - 1) as f32;
+            let v = match (x + y) % 61 {
+                0 => [f32::NAN, 1.0, 1.0],
+                1 => [f32::INFINITY, 0.2, 0.0],
+                2 => [-0.5, 0.5, 2.0],
+                _ => [l * (1.0 - mix), l * 0.6, l * mix],
+            };
+            [v[0], v[1], v[2], 1.0]
+        })
+        .collect();
+    let plan = FramePlan::Layers {
+        width: w,
+        height: h,
+        layers: vec![PlanLayer::new(Arc::new(VideoFrame::rgba_f32(w as u32, h as u32, px)), Affine::IDENTITY, 1.0, Blend::Normal)],
+    };
+    let prep = prepare_with(&plan, c.uploads_raw_16bit());
+    // the accumulator as the GPU holds it (half floats), so only the conversion is compared
+    let (_, _, acc) = c.render_export_prepared(&plan, Some(&prep)).expect("readback");
+    for (working, hlg) in [(WorkingSpace::Rec2100Pq, false), (WorkingSpace::Rec2100Hlg, true)] {
+        let pipe = ColorPipeline { working, wide_gamut: false, auto_tone_map: true };
+        let tf = OutputTransform::new(&pipe, working.output_space());
+        assert!(tf.is_identity(), "{working:?}: the GPU conversion has no gamut or tone stage");
+        let mut rgb = Vec::with_capacity(w * h * 3);
+        for p in acc.as_chunks::<4>().0 {
+            rgb.extend_from_slice(&tf.encode([p[0], p[1], p[2]]));
+        }
+        let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        let (kr, kb) = (0.2627, 0.0593);
+        filmcraft_export::rgbf_to_yuv420_10(&rgb, w, h, filmcraft_export::Matrix::new(kr, kb), &mut y, &mut u, &mut v).unwrap();
+        let got = c.read_accumulator_p010(P010Params { kr, kb, hlg }).expect("p010 readback");
+        assert_eq!((got.w as usize, got.h as usize, got.y.len(), got.uv.len()), (w, h, w * h, u.len() * 2));
+        let mut worst = 0u32;
+        let mut exact = 0usize;
+        let cmp = |gpu: u16, cpu: u16, what: &str, i: usize| {
+            assert_eq!(gpu & 63, 0, "{working:?} {what}[{i}]: the code is not MSB-aligned");
+            gpu >> 6 == cpu
+        };
+        let samples = got
+            .y
+            .iter()
+            .zip(&y)
+            .map(|(a, b)| (*a, *b, "y"))
+            .chain(got.uv.chunks_exact(2).zip(u.iter().zip(&v)).flat_map(|(g, (u, v))| [(g[0], *u, "cb"), (g[1], *v, "cr")]));
+        let mut total = 0usize;
+        for (i, (gpu, cpu, what)) in samples.enumerate() {
+            let d = (i64::from(gpu >> 6) - i64::from(cpu)).unsigned_abs() as u32;
+            cmp(gpu, cpu, what, i);
+            worst = worst.max(d);
+            exact += usize::from(d == 0);
+            total += 1;
+        }
+        eprintln!("{working:?}: {exact}/{total} codes identical, worst difference {worst}");
+        assert!(worst <= 1, "{working:?}: the GPU conversion is {worst} codes away from the CPU one");
+        assert!(exact * 100 >= total * 99, "{working:?}: only {exact} of {total} codes identical");
+    }
+}
+
+#[test]
 fn gpu_adjustment_step_matches_cpu_between_layers() {
     use filmcraft_project::ParamValue;
     use filmcraft_render::gpufx::FxOp;

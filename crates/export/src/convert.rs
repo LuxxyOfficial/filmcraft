@@ -330,6 +330,23 @@ pub fn rgbf_to_yuv420_10(rgb: &[f32], w: usize, h: usize, m: Matrix, y: &mut Vec
     Ok(())
 }
 
+/// [`rgbf_to_yuv420_10`] packed as P010 into `out` (resized): little-endian 16-bit samples with the
+/// code in the top ten bits, `w * h` luma samples and then the interleaved Cb, Cr samples of
+/// `ceil(w / 2) * ceil(h / 2)` chroma positions, no row padding. This is the layout the GPU's P010
+/// read-back has, so a frame can go either way into [`crate::VideoEncoder::encode_p010`].
+pub fn rgbf_to_p010(rgb: &[f32], w: usize, h: usize, m: Matrix, out: &mut Vec<u8>) -> Result<()> {
+    let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+    rgbf_to_yuv420_10(rgb, w, h, m, &mut y, &mut u, &mut v)?;
+    out.clear();
+    out.reserve(y.len() * 2 + u.len() * 4);
+    out.extend(y.iter().flat_map(|c| (c << 6).to_le_bytes()));
+    out.extend(u.iter().zip(&v).flat_map(|(u, v)| {
+        let ([u0, u1], [v0, v1]) = ((u << 6).to_le_bytes(), (v << 6).to_le_bytes());
+        [u0, u1, v0, v1]
+    }));
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

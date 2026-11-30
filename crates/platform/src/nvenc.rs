@@ -416,6 +416,22 @@ impl Nvenc {
         self.submit_picture(index, |l| fill_p010(l, y, u, v, w, h))
     }
 
+    /// Encode picture `index` from a finished P010 picture: little-endian 16-bit samples with the
+    /// code in the top ten bits, the `w * h` luma plane then the interleaved Cb, Cr plane, no row
+    /// padding (what `filmcraft_export::rgbf_to_p010` and the GPU conversion make). Only the
+    /// picture's size is checked: the codes are the caller's. An error for a Main encoder.
+    pub fn encode_p010(&mut self, p010: &[u8], index: u64) -> Result<Vec<Packet>, String> {
+        if !self.ten_bit {
+            return Err("a 10-bit picture for a Main (8-bit) encoder".into());
+        }
+        let (w, h) = (self.size.0 as usize, self.size.1 as usize);
+        let needed = w.saturating_mul(h).saturating_mul(2).saturating_add((w / 2).saturating_mul(h / 2).saturating_mul(4));
+        if p010.len() != needed {
+            return Err(format!("a {} byte P010 picture for a {w}x{h} encoder ({needed} bytes)", p010.len()));
+        }
+        self.submit_picture(index, |l| fill_p010_packed(l, p010, w, h))
+    }
+
     fn submit_picture(&mut self, index: u64, fill: impl FnOnce(Locked<'_>)) -> Result<Vec<Packet>, String> {
         let mut out = Vec::new();
         let slot = match self.free.pop() {
@@ -536,6 +552,33 @@ fn fill_p010(l: Locked<'_>, y: &[u16], u: &[u16], v: &[u16], w: usize, h: usize)
         for ((d, a), b) in dst.as_chunks_mut::<4>().0.iter_mut().zip(ur).zip(vr) {
             let ([u0, u1], [v0, v1]) = (code(*a), code(*b));
             *d = [u0, u1, v0, v1];
+        }
+    }
+}
+
+/// Copy a packed P010 picture (luma plane, then the interleaved chroma plane, no row padding) into
+/// a P010 input buffer with `pitch` in bytes. A row the pitch cannot hold is skipped, never overrun.
+fn fill_p010_packed(l: Locked<'_>, p010: &[u8], w: usize, h: usize) {
+    let pitch = l.pitch;
+    if w == 0 || pitch == 0 {
+        return;
+    }
+    let row = w.saturating_mul(2);
+    let (src_luma, src_chroma) = p010.split_at(row.saturating_mul(h).min(p010.len()));
+    let (luma, chroma) = l.data.split_at_mut(pitch.saturating_mul(h).min(l.data.len()));
+    // chroma rows hold `w / 2` Cb, Cr pairs: as many bytes as a luma row for an even width
+    let crow = (w / 2).saturating_mul(4);
+    for (src, dst) in src_luma.chunks_exact(row).zip(luma.chunks_exact_mut(pitch)).take(h) {
+        if let Some(d) = dst.get_mut(..row) {
+            d.copy_from_slice(src);
+        }
+    }
+    if crow == 0 {
+        return;
+    }
+    for (src, dst) in src_chroma.chunks_exact(crow).zip(chroma.chunks_exact_mut(pitch)).take(h / 2) {
+        if let Some(d) = dst.get_mut(..crow) {
+            d.copy_from_slice(src);
         }
     }
 }
@@ -706,6 +749,28 @@ mod tests {
         let mut b2 = vec![0u8; pitch * h * 3 / 2];
         fill_p010(Locked { data: &mut b2, pitch }, &[0xFFFF; 8], &[0xFFFF; 2], &[0xFFFF; 2], w, h);
         assert_eq!(u16::from_le_bytes([b2[0], b2[1]]), 1023 << 6);
+    }
+
+    #[test]
+    fn a_packed_p010_picture_fills_the_buffer_like_the_planes_do() {
+        // padded pitch, several rows of both planes, hostile lengths never panic
+        let (w, h, pitch) = (8usize, 4usize, 24usize);
+        let y: Vec<u16> = (0..w * h).map(|i| (i as u16 * 29) & 0x3ff).collect();
+        let (u, v): (Vec<u16>, Vec<u16>) = ((0..w * h / 4).map(|i| 100 + i as u16 * 7).collect(), (0..w * h / 4).map(|i| 900 - i as u16 * 5).collect());
+        let mut planes = vec![0xAAu8; pitch * h * 3 / 2];
+        fill_p010(Locked { data: &mut planes, pitch }, &y, &u, &v, w, h);
+        let mut packed = Vec::new();
+        packed.extend(y.iter().flat_map(|c| (c << 6).to_le_bytes()));
+        packed.extend(u.iter().zip(&v).flat_map(|(u, v)| [(u << 6).to_le_bytes(), (v << 6).to_le_bytes()].concat()));
+        let mut got = vec![0xAAu8; pitch * h * 3 / 2];
+        fill_p010_packed(Locked { data: &mut got, pitch }, &packed, w, h);
+        assert_eq!(got, planes);
+        for pitch in [0usize, 1, 7, 15, 16] {
+            let mut buf = vec![0u8; pitch * h * 3 / 2];
+            fill_p010_packed(Locked { data: &mut buf, pitch }, &packed, w, h);
+            fill_p010_packed(Locked { data: &mut buf, pitch }, &packed[..5], w, h);
+        }
+        fill_p010_packed(Locked { data: &mut [], pitch: 0 }, &[], 0, 0);
     }
 
     #[test]

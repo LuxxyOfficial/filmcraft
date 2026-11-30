@@ -124,7 +124,7 @@ fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider,
             if filmcraft_media::pending::take() {
                 pending.store(true, Ordering::Relaxed);
             }
-            if let Some(prepare) = prepare {
+            if let Some(prepare) = prepare.filter(|_| !pipe.is_p010()) {
                 let index = u64::try_from(fi - f0).unwrap_or(u64::MAX);
                 prepare(&EncoderFrame { width: pipe.w, height: pipe.h, rgba: &frame.0, hdr: pipe.hdr_out.then_some(frame.1.as_slice()), index });
             }
@@ -304,6 +304,13 @@ impl Exporter {
         }
         let (venc, declined) = make_venc(&settings, pipe.w, pipe.h, pipe.rate)?;
         log::info!("{} export: {} encoder", settings.video_format().label(), venc.hardware().unwrap_or("software"));
+        // an encoder that takes finished P010 pictures lets the GPU do the PQ/HLG encode and the
+        // 4:2:0 conversion (a 4K HDR frame then reads back as 12 MB of picture, not 100 MB of floats)
+        if let Some((kr, kb)) = venc.p010_input()
+            && pipe.enable_p010(kr, kb)
+        {
+            log::info!("HDR export: the GPU converts frames to P010");
+        }
         let warnings: Vec<String> = software_fallback(&settings, venc.as_ref(), declined).into_iter().collect();
         for w in &warnings {
             log::warn!("{w}");
@@ -394,7 +401,7 @@ impl Exporter {
     /// Frames in the next batch, bounded before Rayon can steal nested frame tasks.
     fn batch_len(&self) -> i64 {
         let batch = self.pipe.render_batch_limit(self.batch);
-        if self.overlapping() { overlap_batch(batch, frame_bytes(self.pipe.w, self.pipe.h, self.pipe.hdr_out), self.budget) } else { batch }
+        if self.overlapping() { overlap_batch(batch, self.pipe.frame_bytes(), self.budget) } else { batch }
     }
 
     fn sample_at_frame(&self, f: i64, sr: u32) -> i64 {
@@ -697,6 +704,10 @@ impl Exporter {
     fn encode(&mut self, frames: &[(Vec<u8>, Vec<f32>)], f: i64) -> Result<Vec<EncodedPacket>> {
         let mut packets = Vec::new();
         for (k, (rgba, hdr)) in frames.iter().enumerate() {
+            if self.pipe.is_p010() {
+                packets.extend(self.venc.encode_p010(self.pipe.w, self.pipe.h, rgba, (f - self.f0) as u64 + k as u64)?);
+                continue;
+            }
             let fr = EncoderFrame {
                 width: self.pipe.w,
                 height: self.pipe.h,

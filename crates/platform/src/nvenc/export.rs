@@ -133,6 +133,19 @@ impl VideoEncoder for NvencEncoder {
         Ok(self.packets(ps))
     }
 
+    fn p010_input(&self) -> Option<(f32, f32)> {
+        self.enc.is_ten_bit().then(|| self.signal.kr_kb())
+    }
+
+    fn encode_p010(&mut self, width: u32, height: u32, p010: &[u8], index: u64) -> Result<Vec<EncodedPacket>> {
+        if width != self.w || height != self.h {
+            return Err(ExportError::Encode(format!("NVENC: a {width}x{height} picture for a {}x{} encoder", self.w, self.h)));
+        }
+        let ps = self.enc.encode_p010(p010, index).map_err(|e| ExportError::Encode(format!("NVENC: {e}")))?;
+        filmcraft_export::note_hw_encode_frame();
+        Ok(self.packets(ps))
+    }
+
     fn flush(&mut self) -> Result<Vec<EncodedPacket>> {
         let ps = self.enc.flush().map_err(|e| ExportError::Encode(format!("NVENC: {e}")))?;
         Ok(self.packets(ps))

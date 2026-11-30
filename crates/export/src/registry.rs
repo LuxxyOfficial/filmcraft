@@ -26,6 +26,17 @@ pub struct EncoderFrame<'a> {
     pub index: u64,
 }
 
+/// A GPU-made P010 picture request: what a renderer needs to encode and convert a frame for
+/// [`VideoEncoder::encode_p010`] (see [`FrameRenderer::render_p010`]).
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct P010Request {
+    /// Luma coefficients of the Y'CbCr matrix.
+    pub kr: f32,
+    pub kb: f32,
+    /// HLG transfer (PQ when false).
+    pub hlg: bool,
+}
+
 /// Per-picture work an encoder hands to the export's render threads, see
 /// [`VideoEncoder::prepare_ahead`].
 pub type PrepareAhead = std::sync::Arc<dyn Fn(&EncoderFrame) + Send + Sync>;
@@ -50,6 +61,20 @@ pub trait VideoEncoder: Send {
     /// itself for a picture that has none; the encoded bytes are the same either way.
     fn prepare_ahead(&self) -> Option<PrepareAhead> {
         None
+    }
+    /// For an encoder that takes finished 10-bit pictures ([`VideoEncoder::encode_p010`]): the matrix
+    /// (`kr`, `kb`) its stream is signalled with. Exports of HDR sequences then convert the picture
+    /// to P010 on the GPU where they can, instead of handing over encoded floats in
+    /// [`EncoderFrame::hdr`].
+    fn p010_input(&self) -> Option<(f32, f32)> {
+        None
+    }
+    /// Encode a P010 picture: `width x height` little-endian 16-bit samples with the 10-bit code
+    /// in the top bits, the luma plane and then the interleaved Cb, Cr plane at half size, no row
+    /// padding (the codes [`rgbf_to_p010`](crate::rgbf_to_p010) makes). Only called when
+    /// [`VideoEncoder::p010_input`] is `Some`.
+    fn encode_p010(&mut self, _width: u32, _height: u32, _p010: &[u8], _index: u64) -> Result<Vec<EncodedPacket>> {
+        Err(crate::ExportError::Unsupported("this encoder takes no P010 pictures".into()))
     }
     /// The hardware encoder doing the work ("NVENC", "VideoToolbox"), `None` for FilmCraft's own
     /// software encoders: what the export's [`crate::Report::encoder`] names.
@@ -148,6 +173,23 @@ pub trait FrameRenderer: Send {
             filmcraft_frame::pool::recycle_f32(img.px);
             (w, h, rgba)
         })
+    }
+
+    /// The frame as P010 (see [`VideoEncoder::encode_p010`]) at the render size, encoded and
+    /// converted as [`render`](Self::render) followed by the export's own PQ/HLG encode and
+    /// [`rgbf_to_p010`](crate::rgbf_to_p010) would give it, `(width, height, bytes)`. Asked for by an
+    /// HDR export that needs nothing else done to the picture; `None` (the default) lets the CPU
+    /// reference render this frame.
+    fn render_p010(
+        &mut self,
+        _project: &Project,
+        _seq: ItemId,
+        _t: Tick,
+        _opts: filmcraft_render::RenderOptions,
+        _sources: &dyn SourceProvider,
+        _request: P010Request,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        None
     }
 }
 

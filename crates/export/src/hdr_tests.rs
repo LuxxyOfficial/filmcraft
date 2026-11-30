@@ -281,3 +281,25 @@ fn high10_export_encodes_sdr_and_hdr_frames_at_10_bits() {
         }
     }
 }
+
+/// `rgbf_to_p010` is `rgbf_to_yuv420_10` with the codes in the top ten bits: the luma plane, then Cb
+/// and Cr interleaved, little-endian, odd sizes rounding the chroma planes up.
+#[test]
+fn p010_packing_is_the_10_bit_planes_shifted_and_interleaved() {
+    for (w, h) in [(4usize, 2usize), (5, 3)] {
+        let rgb: Vec<f32> = (0..w * h * 3).map(|i| (i % 17) as f32 / 16.0).collect();
+        let m = Matrix::new(0.2627, 0.0593);
+        let (mut y, mut u, mut v) = (Vec::new(), Vec::new(), Vec::new());
+        rgbf_to_yuv420_10(&rgb, w, h, m, &mut y, &mut u, &mut v).unwrap();
+        let mut out = Vec::new();
+        rgbf_to_p010(&rgb, w, h, m, &mut out).unwrap();
+        assert_eq!(out.len(), y.len() * 2 + u.len() * 4, "{w}x{h}");
+        let samples: Vec<u16> = out.chunks_exact(2).map(|b| u16::from_le_bytes([b[0], b[1]])).collect();
+        assert!(samples.iter().all(|s| s & 63 == 0), "{w}x{h}: codes sit in the top ten bits");
+        let (luma, chroma) = samples.split_at(y.len());
+        assert!(luma.iter().zip(&y).all(|(s, c)| s >> 6 == *c), "{w}x{h}: luma");
+        for (i, pair) in chroma.chunks_exact(2).enumerate() {
+            assert_eq!((pair[0] >> 6, pair[1] >> 6), (u[i], v[i]), "{w}x{h}: chroma {i}");
+        }
+    }
+}

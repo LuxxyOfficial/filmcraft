@@ -24,6 +24,17 @@ pub struct P010Picture {
     pub uv: Vec<u16>,
 }
 
+impl P010Picture {
+    /// The planes as one little-endian byte buffer: luma, then the interleaved chroma.
+    pub fn to_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::with_capacity((self.y.len() + self.uv.len()) * 2);
+        for s in self.y.iter().chain(&self.uv) {
+            out.extend_from_slice(&s.to_le_bytes());
+        }
+        out
+    }
+}
+
 /// Pipelines and targets of the conversion, created on first use.
 pub(crate) struct P010Stage {
     bgl: wgpu::BindGroupLayout,

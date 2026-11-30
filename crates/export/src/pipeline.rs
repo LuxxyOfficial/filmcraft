@@ -13,7 +13,9 @@ use filmcraft_time::FrameRate;
 use rayon::prelude::*;
 
 use crate::settings::{ExportEffects, Placement, Scaling, TextOverlay};
-use crate::{ExportError, ExportSettings, FrameRenderer, GpuRendering, Result, keep_idle_renderers, note_gpu_fallback, note_gpu_frame, take_frame_renderer};
+use crate::{
+    ExportError, ExportSettings, FrameRenderer, GpuRendering, P010Request, Result, keep_idle_renderers, note_gpu_fallback, note_gpu_frame, take_frame_renderer,
+};
 
 /// Image overlays originate outside the project and are expanded to f32 working images. This
 /// admits ordinary 4K artwork while keeping both source decode and resampling bounded.
@@ -24,6 +26,11 @@ fn bounded_overlay_dimensions(w: usize, h: usize) -> Result<()> {
         return Err(ExportError::Unsupported("image overlay exceeds the pixel budget".into()));
     }
     Ok(())
+}
+
+/// Bytes of a `w x h` P010 picture without row padding.
+pub(crate) fn p010_len(w: usize, h: usize) -> usize {
+    w * h * 2 + w.div_ceil(2) * h.div_ceil(2) * 4
 }
 
 /// Where the rendered picture lands in the output frame.
@@ -156,6 +163,12 @@ pub(crate) struct Pipeline {
     /// with nothing to fit, no overlay): the renderers hand over the final 8-bit frame
     /// ([`FrameRenderer::render_rgba8`]).
     rgba8_direct: bool,
+    /// The same for an HDR export whose encoded signal is exactly the working space's (no gamut or
+    /// tone stage), so the renderers can encode and convert to P010 themselves.
+    hdr_direct: bool,
+    /// Set by [`enable_p010`](Self::enable_p010) when the encoder takes P010 pictures: every frame
+    /// is then a P010 byte buffer in the frame's first vector ([`frame`](Self::frame)).
+    p010: std::sync::OnceLock<P010Request>,
 }
 
 impl Drop for Pipeline {
@@ -248,6 +261,18 @@ impl Pipeline {
             && geom.offset == (0, 0)
             && (w, h) == (r.width, r.height)
             && geom.content.is_none_or(|c| c == (w as usize, h as usize));
+        let hdr_direct = hdr_out
+            && !settings.keeps_alpha()
+            && overlay.is_none()
+            && !name_overlay
+            && !effects.timecode_overlay.enabled
+            && !effects.video_limiter.enabled
+            && geom.offset == (0, 0)
+            && (w, h) == (r.width, r.height)
+            && geom.content.is_none_or(|c| c == (w as usize, h as usize))
+            && out_tf
+                .as_ref()
+                .is_some_and(|tf| tf.is_identity() && matches!(tf.target, filmcraft_color::ColorSpace::Rec2100Pq | filmcraft_color::ColorSpace::Rec2100Hlg));
         Ok(Pipeline {
             renderer,
             seq_rate: q.settings.frame_rate,
@@ -267,7 +292,58 @@ impl Pipeline {
             effects,
             overlay,
             rgba8_direct,
+            hdr_direct,
+            p010: std::sync::OnceLock::new(),
         })
+    }
+
+    /// Take P010 pictures from here on, for an encoder that does ([`crate::VideoEncoder::p010_input`],
+    /// its matrix `kr`, `kb`): an HDR export with nothing to fit or overlay and a GPU renderer lets the
+    /// renderer encode and convert the picture. False (and nothing changes) when the export does
+    /// not qualify.
+    pub fn enable_p010(&self, kr: f32, kb: f32) -> bool {
+        if !self.hdr_direct || self.renderer.is_none() {
+            return false;
+        }
+        let hlg = self.out_tf.as_ref().is_some_and(|tf| tf.target == filmcraft_color::ColorSpace::Rec2100Hlg);
+        self.p010.set(P010Request { kr, kb, hlg }).is_ok()
+    }
+
+    /// Whether frames are P010 byte buffers ([`enable_p010`](Self::enable_p010)).
+    pub fn is_p010(&self) -> bool {
+        self.p010.get().is_some()
+    }
+
+    /// Bytes of one frame as the job holds it while it waits for the encoder.
+    pub(crate) fn frame_bytes(&self) -> u64 {
+        if self.is_p010() { p010_len(self.w as usize, self.h as usize) as u64 } else { crate::job::frame_bytes(self.w, self.h, self.hdr_out) }
+    }
+
+    /// P010 frame `t` (see [`enable_p010`](Self::enable_p010)): from the GPU renderer where it can
+    /// make it, otherwise rendered on the CPU and converted exactly as the encoder would have.
+    fn frame_p010(&self, req: P010Request, t: filmcraft_time::Tick, pool: Option<&RendererPool>, sources: &dyn SourceProvider) -> Vec<u8> {
+        let (w, h) = (self.w as usize, self.h as usize);
+        if let Some(pool) = pool {
+            let asked = web_time::Instant::now();
+            let got = pool
+                .with(|r| {
+                    crate::note_lock_wait(asked.elapsed());
+                    r.render_p010(&self.project, self.seq, t, self.opts, sources, req)
+                })
+                .flatten();
+            if let Some((_, _, bytes)) = got.filter(|(gw, gh, b)| (*gw, *gh) == (w, h) && b.len() == p010_len(w, h)) {
+                note_gpu_frame();
+                return bytes;
+            }
+            note_gpu_fallback();
+        }
+        let (_, rgb) = self.finish(filmcraft_render::render_sequence(&self.project, self.seq, t, self.opts, sources), t);
+        let mut out = Vec::new();
+        if let Err(e) = crate::rgbf_to_p010(&rgb, w, h, crate::Matrix::new(req.kr, req.kb), &mut out) {
+            log::error!("P010 conversion: {e}");
+            out.clear();
+        }
+        out
     }
 
     /// Output frame `f` as straight sRGB RGBA8 at the output size, or for HDR exports the encoded
@@ -281,6 +357,9 @@ impl Pipeline {
         // inside the pool, as many frames at a time as there are renderers instead of one per
         // export thread.
         let pool = self.renderer.as_ref().filter(|pool| !filmcraft_render::plan::is_cpu_frame(&self.project, self.seq, t, self.opts, pool.caps));
+        if let Some(req) = self.p010.get().copied() {
+            return (self.frame_p010(req, t, pool, sources), Vec::new());
+        }
         if self.rgba8_direct
             && let Some(pool) = pool
         {

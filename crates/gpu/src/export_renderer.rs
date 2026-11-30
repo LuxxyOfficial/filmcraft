@@ -207,6 +207,40 @@ impl ExportRenderer {
     }
 }
 
+impl ExportRenderer {
+    /// One frame as P010 for an HDR export that needs nothing else done to the picture: composited,
+    /// PQ/HLG encoded and converted to 10-bit 4:2:0 on the GPU, `(width, height, bytes)` in the
+    /// layout of `filmcraft_export::rgbf_to_p010`. `None` when this frame must go to the CPU
+    /// renderer (a plan that is a CPU image already, an error, a failed read-back).
+    pub fn render_p010(
+        &mut self,
+        project: &Project,
+        seq: ItemId,
+        t: Tick,
+        opts: RenderOptions,
+        sources: &dyn SourceProvider,
+        params: crate::P010Params,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        let plan = plan_frame(project, seq, t, opts, self.compositor.caps(), sources);
+        match &plan {
+            // a CPU image goes through the export's own conversion
+            FramePlan::Image(_) => None,
+            FramePlan::Layers { .. } | FramePlan::Composite { .. } => {
+                if device_failed() {
+                    return None;
+                }
+                let prep = prepare_with(&plan, self.compositor.uploads_raw_16bit());
+                let pic = self.compositor.render_export_p010_prepared(&plan, Some(&prep), params)?;
+                if device_failed() {
+                    return None;
+                }
+                timing::add_frame();
+                Some((pic.w as usize, pic.h as usize, pic.to_bytes()))
+            }
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;

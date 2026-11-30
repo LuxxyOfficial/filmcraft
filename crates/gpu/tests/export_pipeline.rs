@@ -41,6 +41,18 @@ impl FrameRenderer for GpuFrameRenderer {
     ) -> Option<(usize, usize, Vec<u8>)> {
         self.0.render_rgba8(project, seq, t, opts, sources)
     }
+
+    fn render_p010(
+        &mut self,
+        project: &filmcraft_project::Project,
+        seq: filmcraft_project::ItemId,
+        t: filmcraft_time::Tick,
+        opts: filmcraft_render::RenderOptions,
+        sources: &dyn filmcraft_render::SourceProvider,
+        request: filmcraft_export::P010Request,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        self.0.render_p010(project, seq, t, opts, sources, filmcraft_gpu::P010Params { kr: request.kr, kb: request.kb, hlg: request.hlg })
+    }
 }
 
 /// The colour matte on V1, and with `adjusted` an adjustment layer over it on V2 (Proc Amp and

@@ -644,7 +644,9 @@ fn gpu_hook_rgba8_direct_hdr_limiter_and_fallbacks() {
 
     // 7e. HDR output (`hdr_out == true`) -> bypasses `render_rgba8`:
     //     - On a Rec.2100 PQ sequence, `export()` sets `hdr_out = true` (`rgba8_direct = false`)
-    //       and `is_cpu_frame` sends the wide-gamut frame to the CPU (`rgba8_calls == 0`).
+    //       and a plain clip frame is planned for the GPU compositor, which hands back the working
+    //       float image through `render` (`rgba8_calls == 0`, no fallback); frames the compositor
+    //       cannot do stay on the CPU (see `hdr_sequence_export_frames_are_planned_for_the_gpu`).
     //     - On `Pipeline::new(..., hdr_out = true)`, `!hdr_out` directly disables `rgba8_direct`
     //       so `pipe.frame(...)` calls float `render` (`f32_calls == 1, rgba8_calls == 0`) and
     //       encodes HDR floats.
@@ -664,7 +666,11 @@ fn gpu_hook_rgba8_direct_hdr_limiter_and_fallbacks() {
     let f32_calls = RENDER_F32_CALLS.load(std::sync::atomic::Ordering::SeqCst);
     let rgba8_calls = RENDER_RGBA8_CALLS.load(std::sync::atomic::Ordering::SeqCst);
     let stats = gpu_render_stats();
-    assert_eq!((f32_calls, rgba8_calls, stats.frames, stats.fallbacks), (0, 0, 0, 2), "Rec.2100 PQ export bypasses render_rgba8 and renders on CPU");
+    assert_eq!(
+        (f32_calls, rgba8_calls, stats.frames, stats.fallbacks),
+        (2, 0, 2, 0),
+        "Rec.2100 PQ export renders plain clips on the GPU through the float path, never render_rgba8"
+    );
 
     crate::reset_frame_renderers_for_tests();
     RENDER_F32_CALLS.store(0, std::sync::atomic::Ordering::SeqCst);
@@ -676,6 +682,44 @@ fn gpu_hook_rgba8_direct_hdr_limiter_and_fallbacks() {
     let rgba8_calls = RENDER_RGBA8_CALLS.load(std::sync::atomic::Ordering::SeqCst);
     assert_eq!((f32_calls, rgba8_calls), (1, 0), "hdr_out = true disables rgba8_direct and calls float render");
     assert!(rgba.is_empty() && hdr_f32.len() == 320 * 180 * 3, "hdr_out produces encoded float RGB");
+
+    // 7e'. An encoder that takes P010 (`enable_p010`): the renderer's P010 bytes go through as the
+    //      frame; a missing or wrong-sized answer is a counted fallback, rendered on the CPU and
+    //      converted exactly as the encoder would have; without a renderer, or for SDR, the
+    //      pipeline stays on the float path.
+    {
+        let (w, h) = (320usize, 180usize);
+        let want = crate::pipeline::p010_len(w, h);
+        let (kr, kb) = (0.2627f32, 0.0593f32);
+        // what the CPU makes of the frame: the float picture, converted
+        crate::reset_frame_renderers_for_tests();
+        let cpu = crate::pipeline::Pipeline::new(hdr_p.clone(), seq, &s_hdr, true).unwrap();
+        assert!(!cpu.enable_p010(kr, kb), "no renderer, nothing to gain: the float path stays");
+        let (_, rgb) = cpu.frame(0, &m);
+        let mut expected = Vec::new();
+        crate::rgbf_to_p010(&rgb, w, h, crate::Matrix::new(kr, kb), &mut expected).unwrap();
+        assert_eq!(expected.len(), want);
+        let sdr = crate::pipeline::Pipeline::new(p.clone(), seq, &s_hdr, false).unwrap();
+        assert!(!sdr.enable_p010(kr, kb), "SDR exports have no P010 path");
+
+        for (mode, label) in [(0u8, "gpu"), (1, "none"), (2, "wrong size")] {
+            crate::reset_frame_renderers_for_tests();
+            P010_MODE.store(mode, std::sync::atomic::Ordering::SeqCst);
+            crate::register_frame_renderer(|| Some(Box::new(P010Renderer) as Box<dyn FrameRenderer>));
+            let pipe = crate::pipeline::Pipeline::new(hdr_p.clone(), seq, &s_hdr, true).unwrap();
+            assert!(pipe.enable_p010(kr, kb) && pipe.is_p010(), "{label}");
+            let (bytes, floats) = pipe.frame(0, &m);
+            assert!(floats.is_empty(), "{label}: a P010 frame has no floats");
+            let stats = gpu_render_stats();
+            if mode == 0 {
+                assert!(bytes.iter().all(|b| *b == 0x55) && bytes.len() == want, "{label}: the renderer's picture goes through untouched");
+                assert_eq!((stats.frames, stats.fallbacks), (1, 0), "{label}");
+            } else {
+                assert_eq!(bytes, expected, "{label}: the CPU fallback is the encoder's own conversion");
+                assert_eq!((stats.frames, stats.fallbacks), (0, 1), "{label}");
+            }
+        }
+    }
 
     // 7f. Video limiter (`video_limiter.enabled = true`) -> uses `render_rgba8` and clamps
     //     identically to `limit_rgba8` on the float `finish()` path.
@@ -697,6 +741,46 @@ fn gpu_hook_rgba8_direct_hdr_limiter_and_fallbacks() {
         let (f32_calls, rgba8_calls, stats) = run(&name, mode, &|_| {});
         assert_eq!((f32_calls, rgba8_calls, stats.frames, stats.fallbacks), (0, 2, 0, 2), "{label}: rejected render_rgba8 must count as fallback");
         assert_eq!(first(&name), first("off"), "{label}: rejected render_rgba8 must fall back to CPU reference");
+    }
+}
+
+/// 0: a P010 picture of 0x55 bytes, 1: `None`, 2: a picture of the wrong size.
+static P010_MODE: std::sync::atomic::AtomicU8 = std::sync::atomic::AtomicU8::new(0);
+
+/// A renderer that answers `render_p010` as [`P010_MODE`] says.
+struct P010Renderer;
+
+impl FrameRenderer for P010Renderer {
+    fn render(
+        &mut self,
+        _project: &Project,
+        _seq: ItemId,
+        _t: Tick,
+        _opts: filmcraft_render::RenderOptions,
+        _sources: &dyn SourceProvider,
+    ) -> Option<filmcraft_render::Image> {
+        None
+    }
+
+    fn caps(&self) -> filmcraft_render::plan::DeviceCaps {
+        filmcraft_render::plan::DeviceCaps::ALL
+    }
+
+    fn render_p010(
+        &mut self,
+        _project: &Project,
+        _seq: ItemId,
+        _t: Tick,
+        _opts: filmcraft_render::RenderOptions,
+        _sources: &dyn SourceProvider,
+        _request: crate::P010Request,
+    ) -> Option<(usize, usize, Vec<u8>)> {
+        let (w, h) = (320, 180);
+        match P010_MODE.load(std::sync::atomic::Ordering::SeqCst) {
+            0 => Some((w, h, vec![0x55; crate::pipeline::p010_len(w, h)])),
+            1 => None,
+            _ => Some((w, h, vec![0x55; 10])),
+        }
     }
 }
 

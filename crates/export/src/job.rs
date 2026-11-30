@@ -574,6 +574,17 @@ impl Exporter {
         note_stage(Stage::Finish, finishing.elapsed());
         let secs = self.t0.elapsed().as_secs_f64();
         let nframes = self.frames();
+        // what the log needs to say how an export went: speed, GPU against CPU frames, and where the
+        // time went (counters are per process, so a second export in one run adds to the first)
+        let gpu = crate::gpu_render_stats();
+        let stages =
+            crate::stage_times().iter().filter(|(_, ns)| *ns > 0).map(|(s, ns)| format!("{s:?} {:.1}s", *ns as f64 / 1e9)).collect::<Vec<_>>().join(", ");
+        log::info!(
+            "export done: {nframes} frames in {secs:.1}s ({:.1} fps), {} on the GPU compositor, {} CPU fallbacks (this run); stage totals (this run, parallel stages add up): {stages}",
+            nframes as f64 / secs.max(1e-6),
+            gpu.frames,
+            gpu.fallbacks
+        );
         if !self.settings.part_of_batch {
             progress.finished.store(true, Ordering::Relaxed);
             progress.set_status(format!("Done in {secs:.1}s"));

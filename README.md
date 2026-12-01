@@ -33,7 +33,6 @@
 <h1 align="center">FilmCraft</h1>
 
 <p align="center">
-  <b>This is a fork of Filmcraft, this fork was created to try to get gpu acceleration up and running.</b>
   <b>Video editing, color and sound; an open-source, professional non-linear video editor, built in pure Rust.</b>
 </p>
 

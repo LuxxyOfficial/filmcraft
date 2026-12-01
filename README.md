@@ -1,3 +1,11 @@
+> **This is an unofficial personal fork, not the original FilmCraft.**
+> It is a fork of [storytold/filmcraft](https://github.com/storytold/filmcraft) that exists for one purpose:
+> GPU acceleration of 4K HDR (Rec.2100 PQ / HLG) export and preview. The changes live on the
+> [`hdr-gpu-export`](https://github.com/LuxxyOfficial/filmcraft/tree/hdr-gpu-export) branch, and the Windows
+> build is made by the "Windows build (personal fork)" workflow on that branch.
+> It is not affiliated with or endorsed by the original authors, and bugs found here should not be
+> reported to them. Everything below this notice is the original project's README.
+
 <p align="center">
   <a href="https://getartcraft.com/">
     <picture>

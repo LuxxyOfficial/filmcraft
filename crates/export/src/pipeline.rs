@@ -238,9 +238,14 @@ impl Pipeline {
         let renderer = if settings.gpu_rendering == GpuRendering::Off {
             None
         } else {
-            // Four renderers: as fast as one per worker (measured on 16 threads, where more only
-            // contend for memory bandwidth in the read-back), with a quarter of the GPU memory.
-            let count = rayon::current_num_threads().clamp(2, 4);
+            // Four renderers for an SDR export: as fast as one per worker (measured on 16 threads,
+            // where more only contend for memory bandwidth in the read-back), with a quarter of the
+            // GPU memory. An HDR export gets eight: its frames come back as P010 (12 MB at 4K, not
+            // 100 MB of floats), so the read-back no longer contends, and a batch is as many frames
+            // as there are renderers. A batch decodes its source frames one after another before
+            // the last of them reaches the GPU, so a longer batch spends a smaller share of its
+            // time on that wait (a 4K60 AV1 export measured 4 frames per 63 ms at four renderers).
+            let count = rayon::current_num_threads().clamp(2, if hdr_out { 8 } else { 4 });
             let mut list = Vec::with_capacity(count);
             for _ in 0..count {
                 if let Some(r) = take_frame_renderer() {

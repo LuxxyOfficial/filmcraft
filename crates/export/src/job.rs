@@ -115,9 +115,33 @@ struct Ahead {
 /// must be rendered again.
 /// `prepare` (the encoder's [`VideoEncoder::prepare_ahead`]) then works on each frame, numbered
 /// from `f0` like [`EncoderFrame::index`].
-fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider, prepare: Option<&PrepareAhead>, f0: i64) -> Option<Vec<Frame>> {
+fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider, prepare: Option<&PrepareAhead>, f0: i64, last: i64) -> Option<Vec<Frame>> {
     let pending = AtomicBool::new(false);
-    let frames: Vec<Frame> = (f..end)
+    // The decoder is the slowest stage of a 4K HDR export and runs one picture at a time: while
+    // this batch is drawn, a thread decodes the first pictures of the next one (up to `last`), so
+    // the GPU finds them cached. Few enough to stay inside the decoders' cache budget.
+    let warm = if pipe.is_p010() { end..end.saturating_add(WARM_AHEAD).min(last) } else { end..end };
+    let frames: Vec<Frame> = std::thread::scope(|scope| {
+        if !warm.is_empty() {
+            scope.spawn(|| {
+                for fi in warm {
+                    // a panic here only costs the head start
+                    if catch_unwind(AssertUnwindSafe(|| pipe.warm(fi, sources))).is_err() {
+                        break;
+                    }
+                }
+            });
+        }
+        render_frames(pipe, f, end, prepare, f0, &pending, sources)
+    });
+    (!pending.load(Ordering::Relaxed)).then_some(frames)
+}
+
+/// Frames the render of a batch decodes ahead (see [`render_batch`]).
+const WARM_AHEAD: i64 = 6;
+
+fn render_frames(pipe: &Pipeline, f: i64, end: i64, prepare: Option<&PrepareAhead>, f0: i64, pending: &AtomicBool, sources: &dyn SourceProvider) -> Vec<Frame> {
+    (f..end)
         .into_par_iter()
         .map(|fi| {
             let frame = pipe.frame(fi, sources);
@@ -130,8 +154,7 @@ fn render_batch(pipe: &Pipeline, f: i64, end: i64, sources: &dyn SourceProvider,
             }
             frame
         })
-        .collect();
-    (!pending.load(Ordering::Relaxed)).then_some(frames)
+        .collect()
 }
 
 /// What encoding a batch came to.
@@ -651,7 +674,7 @@ impl Exporter {
             _ => {
                 let (f, end) = (self.next, self.next.saturating_add(self.batch_len()).min(self.f1));
                 let pipe = &self.pipe;
-                match timed(Stage::Render, || render_batch(pipe, f, end, sources, prepare.as_ref(), f0)) {
+                match timed(Stage::Render, || render_batch(pipe, f, end, sources, prepare.as_ref(), f0, self.f1)) {
                     Some(frames) => (f, frames),
                     None => return Ok(Step::Pending),
                 }
@@ -675,11 +698,12 @@ impl Exporter {
             };
         };
         let pipe = self.pipe.clone();
+        let f1 = self.f1;
         let mut slot: Option<std::thread::Result<Option<Vec<Frame>>>> = None;
         let mut encode_done: Option<web_time::Instant> = None;
         let encoded = rayon::in_place_scope(|s| {
             s.spawn(|_| {
-                slot = Some(catch_unwind(AssertUnwindSafe(|| timed(Stage::Render, || render_batch(&pipe, a, b, sources, prepare.as_ref(), f0)))));
+                slot = Some(catch_unwind(AssertUnwindSafe(|| timed(Stage::Render, || render_batch(&pipe, a, b, sources, prepare.as_ref(), f0, f1)))));
             });
             let r = self.encode_batch(f, frames, sources);
             encode_done = Some(web_time::Instant::now());

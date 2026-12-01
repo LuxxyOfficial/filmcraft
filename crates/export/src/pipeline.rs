@@ -314,6 +314,24 @@ impl Pipeline {
         self.p010.set(P010Request { kr, kb, hlg }).is_ok()
     }
 
+    /// Pull the source pictures frame `f` needs into the decoders' caches, drawing nothing. The
+    /// export calls this for the frames after the batch being rendered ([`crate::job`]), so the
+    /// decoder (one picture after another, under its cache's lock) keeps running while the GPU
+    /// works, instead of the GPU waiting on it. The pictures are the ones the renderers ask for
+    /// (the same planner), so the output does not change; a picture evicted before it is used is
+    /// decoded again, as it would have been. Only for frames a renderer draws.
+    pub(crate) fn warm(&self, f: i64, sources: &dyn SourceProvider) {
+        let Some(pool) = self.renderer.as_ref() else { return };
+        let t = self.rate.tick_of(f);
+        if filmcraft_render::plan::is_cpu_frame(&self.project, self.seq, t, self.opts, pool.caps) {
+            return;
+        }
+        drop(filmcraft_render::plan::plan_frame(&self.project, self.seq, t, self.opts, pool.caps, sources));
+        // the flag is per thread and these reads are not a frame's: a source that was not ready
+        // makes the renderer's own request report it
+        let _ = filmcraft_media::pending::take();
+    }
+
     /// Whether frames are P010 byte buffers ([`enable_p010`](Self::enable_p010)).
     pub fn is_p010(&self) -> bool {
         self.p010.get().is_some()

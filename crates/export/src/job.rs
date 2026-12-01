@@ -152,6 +152,52 @@ pub enum Step {
     Done(Report),
 }
 
+/// Process-wide counters at one moment (see [`RunStart::summary`]).
+#[derive(Clone)]
+struct RunStart {
+    gpu: crate::GpuRenderStats,
+    gop: filmcraft_codecs::GopStats,
+    hw: filmcraft_codecs::hw::HwStats,
+    stages: Vec<(crate::Stage, u64)>,
+}
+
+impl RunStart {
+    fn now() -> Self {
+        RunStart { gpu: crate::gpu_render_stats(), gop: filmcraft_codecs::gop_stats(), hw: filmcraft_codecs::hw::hw_stats(), stages: crate::stage_times() }
+    }
+
+    /// What happened since `self`: GPU against CPU frames, decoding and the time per stage. Stage times
+    /// of the parallel render add up over its threads, so they can exceed the wall time.
+    fn summary(&self) -> String {
+        let end = RunStart::now();
+        let ms = |ns: u64| ns as f64 / 1e6;
+        let stages = end
+            .stages
+            .iter()
+            .zip(&self.stages)
+            .filter(|((_, e), (_, s))| e > s)
+            .map(|((stage, e), (_, s))| format!("{stage:?} {:.1}s", ms(e - s) / 1e3))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let (g0, g1) = (&self.gop, &end.gop);
+        let decoded = g1.decoded - g0.decoded;
+        format!(
+            "{} frames on the GPU compositor, {} CPU fallbacks; decoding: {} requests ({} from cache), {} seeks, {} samples decoded, {} pictures out ({} by hardware, {} hardware fallbacks), {:.1}s in decoders ({:.2} ms per sample); stage totals: {stages}",
+            end.gpu.frames - self.gpu.frames,
+            end.gpu.fallbacks - self.gpu.fallbacks,
+            (g1.hits - g0.hits) + (g1.misses - g0.misses),
+            g1.hits - g0.hits,
+            g1.seeks - g0.seeks,
+            decoded,
+            g1.frames - g0.frames,
+            end.hw.frames - self.hw.frames,
+            end.hw.fallbacks - self.hw.fallbacks,
+            ms(g1.decode_ns - g0.decode_ns) / 1e3,
+            if decoded == 0 { 0.0 } else { ms(g1.decode_ns - g0.decode_ns) / decoded as f64 },
+        )
+    }
+}
+
 /// An export of an encoded-video format, advanced one batch at a time.
 pub struct Exporter {
     pipe: Arc<Pipeline>,
@@ -190,6 +236,8 @@ pub struct Exporter {
     vt: usize,
     at: Option<usize>,
     t0: web_time::Instant,
+    /// Process-wide counters when the export began, so its log line reports this export only.
+    start: RunStart,
 }
 
 /// Whether [`Exporter`] handles a format.
@@ -352,6 +400,7 @@ impl Exporter {
             vt: 0,
             at: None,
             t0: web_time::Instant::now(),
+            start: RunStart::now(),
             settings,
         })
     }
@@ -574,17 +623,9 @@ impl Exporter {
         note_stage(Stage::Finish, finishing.elapsed());
         let secs = self.t0.elapsed().as_secs_f64();
         let nframes = self.frames();
-        // what the log needs to say how an export went: speed, GPU against CPU frames, and where the
-        // time went (counters are per process, so a second export in one run adds to the first)
-        let gpu = crate::gpu_render_stats();
-        let stages =
-            crate::stage_times().iter().filter(|(_, ns)| *ns > 0).map(|(s, ns)| format!("{s:?} {:.1}s", *ns as f64 / 1e9)).collect::<Vec<_>>().join(", ");
-        log::info!(
-            "export done: {nframes} frames in {secs:.1}s ({:.1} fps), {} on the GPU compositor, {} CPU fallbacks (this run); stage totals (this run, parallel stages add up): {stages}",
-            nframes as f64 / secs.max(1e-6),
-            gpu.frames,
-            gpu.fallbacks
-        );
+        // what the log needs to say how an export went: speed, GPU against CPU frames, decoding, and
+        // where the time went (the counters are process-wide: this export's share is the difference)
+        log::info!("export done: {nframes} frames in {secs:.1}s ({:.1} fps); {}", nframes as f64 / secs.max(1e-6), self.start.summary());
         if !self.settings.part_of_batch {
             progress.finished.store(true, Ordering::Relaxed);
             progress.set_status(format!("Done in {secs:.1}s"));

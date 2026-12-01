@@ -4,7 +4,17 @@
 > [`hdr-gpu-export`](https://github.com/LuxxyOfficial/filmcraft/tree/hdr-gpu-export) branch, and the Windows
 > build is made by the "Windows build (personal fork)" workflow on that branch.
 > It is not affiliated with or endorsed by the original authors, and bugs found here should not be
-> reported to them. Everything below this notice is the original project's README.
+> reported to them.
+>
+> **About the logging in this fork.** The original FilmCraft already writes a log file on your own
+> computer. This fork writes a bit more into that same file: when an export starts and finishes it
+> records speed, how many frames the GPU or the CPU handled, and video-decoding statistics (counts and
+> timings only, no picture or audio content). The additions are `log::info!` lines in
+> `crates/export/src/job.rs`. They exist to find out why exports are slow. This fork adds no code that
+> sends the log or any data anywhere; it stays in the logs folder. Log files can still contain your
+> Windows user name and file paths, so read one before posting it publicly.
+>
+> Everything below this notice is the original project's README.
 
 <p align="center">
   <a href="https://getartcraft.com/">

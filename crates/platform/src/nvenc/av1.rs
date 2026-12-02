@@ -1,4 +1,4 @@
-//! What is specific to AV1 in the NVENC backend (safe code): the level and tier for a picture size,
+//! What is specific to AV1 in the NVENC backend (safe code, no FFI here): the level and tier for a picture size,
 //! frame rate and bitrate, splitting the encoder's output into OBUs (temporal delimiters are left out
 //! of MP4 samples), and the `av1C` record.
 //!

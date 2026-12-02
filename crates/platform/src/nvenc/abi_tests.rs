@@ -203,6 +203,7 @@ fn nv_enc_codec_config_layout_matches_the_header() {
     assert_eq!(offset_of!(NV_ENC_CODEC_CONFIG, h264Config), 0, "NV_ENC_CODEC_CONFIG.h264Config");
     assert_eq!(offset_of!(NV_ENC_CODEC_CONFIG, reserved), 0, "NV_ENC_CODEC_CONFIG.reserved");
     assert_eq!(offset_of!(NV_ENC_CODEC_CONFIG, hevcConfig), 0, "NV_ENC_CODEC_CONFIG.hevcConfig");
+    assert_eq!(offset_of!(NV_ENC_CODEC_CONFIG, av1Config), 0, "NV_ENC_CODEC_CONFIG.av1Config");
 }
 
 #[test]
@@ -617,4 +618,69 @@ fn bit_field_masks_match_the_header() {
     assert_eq!(HEVC_OUTPUT_RECOVERY_POINT_SEI, 0x40000, "NV_ENC_CONFIG_HEVC.outputRecoveryPointSEI");
     assert_eq!(HEVC_CHROMA_FORMAT_MASK >> HEVC_CHROMA_FORMAT_SHIFT, 3, "chromaFormatIDC is 2 bits");
     assert_eq!(HEVC_PIXEL_BIT_DEPTH_MASK >> HEVC_PIXEL_BIT_DEPTH_SHIFT, 7, "pixelBitDepthMinus8 is 3 bits");
+}
+
+/// `NV_ENC_CONFIG_AV1` (API 12.1): printed by a C program built from NVIDIA's MIT-licensed
+/// `nvEncodeAPI.h` (gcc, x86_64; the same on MSVC for these fixed-width members), as for the other
+/// structures here.
+#[test]
+fn nv_enc_config_av1_layout_matches_the_header() {
+    assert_eq!((size_of::<NV_ENC_CONFIG_AV1>(), align_of::<NV_ENC_CONFIG_AV1>()), (1552, 8), "NV_ENC_CONFIG_AV1");
+    macro_rules! at {
+        ($($field:ident = $offset:expr),* $(,)?) => {
+            $(assert_eq!(offset_of!(NV_ENC_CONFIG_AV1, $field), $offset, concat!("NV_ENC_CONFIG_AV1.", stringify!($field)));)*
+        };
+    }
+    at!(
+        level = 0,
+        tier = 4,
+        minPartSize = 8,
+        maxPartSize = 12,
+        flags = 16,
+        idrPeriod = 20,
+        intraRefreshPeriod = 24,
+        intraRefreshCnt = 28,
+        maxNumRefFramesInDPB = 32,
+        numTileColumns = 36,
+        numTileRows = 40,
+        tileWidths = 48,
+        tileHeights = 56,
+    );
+}
+
+#[test]
+fn nv_enc_config_av1_colour_and_reference_fields_match_the_header() {
+    macro_rules! at {
+        ($($field:ident = $offset:expr),* $(,)?) => {
+            $(assert_eq!(offset_of!(NV_ENC_CONFIG_AV1, $field), $offset, concat!("NV_ENC_CONFIG_AV1.", stringify!($field)));)*
+        };
+    }
+    at!(
+        maxTemporalLayersMinus1 = 64,
+        colorPrimaries = 68,
+        transferCharacteristics = 72,
+        matrixCoefficients = 76,
+        colorRange = 80,
+        chromaSamplePosition = 84,
+        useBFramesAsRef = 88,
+        filmGrainParams = 96,
+        numFwdRefs = 104,
+        numBwdRefs = 108,
+        reserved1 = 112,
+        reserved2 = 1056,
+    );
+    // the bit-fields of `flags`: the word with that one field set to 1
+    assert_eq!([AV1_OUTPUT_ANNEX_B, AV1_ENABLE_TIMING_INFO, AV1_DISABLE_SEQ_HDR, AV1_REPEAT_SEQ_HDR, AV1_ENABLE_INTRA_REFRESH], [0x1, 0x2, 0x10, 0x20, 0x40],);
+    assert_eq!(
+        [AV1_CHROMA_FORMAT_MASK >> AV1_CHROMA_FORMAT_SHIFT, AV1_ENABLE_BITSTREAM_PADDING, AV1_ENABLE_CUSTOM_TILE_CONFIG, AV1_ENABLE_FILM_GRAIN],
+        [0x3, 0x200, 0x400, 0x800],
+    );
+    assert_eq!(1 << AV1_CHROMA_FORMAT_SHIFT, 0x80);
+    assert_eq!(1 << AV1_INPUT_BIT_DEPTH_SHIFT, 0x1000);
+    assert_eq!(1 << AV1_PIXEL_BIT_DEPTH_SHIFT, 0x8000);
+    assert_eq!((AV1_INPUT_BIT_DEPTH_MASK, AV1_PIXEL_BIT_DEPTH_MASK), (0x7000, 0x38000));
+    // the level and tier constants, and the GUIDs
+    assert_eq!((NV_ENC_LEVEL_AV1_AUTOSELECT, NV_ENC_TIER_AV1_0, NV_ENC_TIER_AV1_1), (24, 0, 1));
+    assert_eq!(NV_ENC_CODEC_AV1_GUID.to_u128(), 0x0a352289_0aa7_4759_862d_5d15cd16d254);
+    assert_eq!(NV_ENC_AV1_PROFILE_MAIN_GUID.to_u128(), 0x5f2a39f5_f14e_4f95_9a9e_b76d568fcf97);
 }

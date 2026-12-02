@@ -28,6 +28,7 @@
 //! declines what NVENC cannot do (no NVIDIA GPU or driver, sizes, HDR, two-pass, MXF...) and the
 //! software encoder takes over. A declined HEVC export is an error that says why.
 
+pub mod av1;
 #[allow(unsafe_code)]
 pub(crate) mod device;
 pub mod export;
@@ -42,7 +43,7 @@ mod abi_tests;
 
 use std::collections::VecDeque;
 
-use filmcraft_isobmff::HevcConfig;
+use filmcraft_isobmff::{Av1Config, HevcConfig};
 
 pub use self::session::{Caps, Codec, Params, Sei, Signal};
 use self::session::{Locked, Session, Submitted};
@@ -57,6 +58,10 @@ pub enum Profile {
     HevcMain,
     /// H.265 Main 10: 10-bit 4:2:0 (P010 input), for HDR (PQ / HLG) and 10-bit SDR.
     HevcMain10,
+    /// AV1 Main profile, 8-bit 4:2:0.
+    Av1Main,
+    /// AV1 Main profile, 10-bit 4:2:0 (P010 input), for HDR (PQ / HLG) and 10-bit SDR.
+    Av1Main10,
 }
 
 impl Profile {
@@ -64,8 +69,14 @@ impl Profile {
     pub fn codec(self) -> Codec {
         match self {
             Profile::HevcMain | Profile::HevcMain10 => Codec::Hevc,
+            Profile::Av1Main | Profile::Av1Main10 => Codec::Av1,
             _ => Codec::H264,
         }
+    }
+
+    /// Whether pictures go in as 10-bit P010.
+    pub fn is_ten_bit(self) -> bool {
+        matches!(self, Profile::HevcMain10 | Profile::Av1Main10)
     }
 }
 
@@ -92,7 +103,8 @@ pub struct Config {
 
 /// One encoded picture in decoding order.
 pub struct Packet {
-    /// Length-prefixed (4 bytes) NAL units, without parameter sets or access unit delimiters.
+    /// Length-prefixed (4 bytes) NAL units, without parameter sets or access unit delimiters (AV1:
+    /// the OBUs of the picture, without the temporal delimiter).
     pub data: Vec<u8>,
     pub key: bool,
     /// Presentation / decoding time in frames.
@@ -113,6 +125,8 @@ pub struct Nvenc {
     pps: Vec<u8>,
     /// The `hvcC` record (HEVC only), built from the parameter sets the encoder wrote.
     hvcc: Option<HevcConfig>,
+    /// The `av1C` record (AV1 only).
+    av1c: Option<Av1Config>,
     /// Frames the output is delayed by reordering (0 or 1).
     delay: u32,
     free: Vec<usize>,
@@ -177,6 +191,9 @@ pub fn warm_hevc_probe() {
             if std::panic::catch_unwind(hevc_hdr_available).is_err() {
                 log::warn!("the hardware HEVC Main 10 probe panicked; the export will ask again");
             }
+            if std::panic::catch_unwind(av1_hdr_available).is_err() {
+                log::warn!("the hardware AV1 probe panicked; the export will ask again");
+            }
         });
         if let Err(e) = spawned {
             log::info!("hardware HEVC probe thread not started: {e}");
@@ -213,6 +230,41 @@ pub fn hevc_hdr_available() -> bool {
     })
 }
 
+/// Whether this system's NVENC can encode AV1 (RTX 40 series and later): a session opened and an AV1
+/// encoder created for a small picture, once. What makes the AV1 export format available.
+pub fn av1_available() -> bool {
+    *AV1_AVAILABLE.get_or_init(|| probe_av1(Profile::Av1Main))
+}
+
+/// Whether NVENC can encode 10-bit AV1 (HDR: PQ / HLG): AV1 works and a 10-bit session opened.
+pub fn av1_hdr_available() -> bool {
+    *AV1_HDR_AVAILABLE.get_or_init(|| av1_available() && probe_av1(Profile::Av1Main10))
+}
+
+fn probe_av1(profile: Profile) -> bool {
+    let probe = Config {
+        width: 640,
+        height: 360,
+        fps: (30, 1),
+        bitrate_kbps: 2000,
+        max_bitrate_kbps: 3000,
+        cbr: false,
+        keyint: 30,
+        profile,
+        level: None,
+        sar: None,
+        bframes: false,
+    };
+    let result = Nvenc::with_signal(&probe, &Signal::default());
+    if let Err(why) = &result {
+        log::info!("no hardware AV1 encoder ({profile:?}): {why}");
+    }
+    result.is_ok()
+}
+
+static AV1_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+static AV1_HDR_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
+
 /// The answer of [`hevc_hdr_available`], once asked.
 static HEVC_HDR_AVAILABLE: std::sync::OnceLock<bool> = std::sync::OnceLock::new();
 
@@ -242,8 +294,11 @@ impl Nvenc {
     /// Open an 8-bit encoder that takes straight RGBA8 pictures ([`Nvenc::encode_rgba`]) and converts
     /// them to 4:2:0 on the GPU, or say why not (Main 10, or a driver that refuses RGB input).
     pub fn with_rgba_input(cfg: &Config, signal: &Signal) -> Result<Self, String> {
-        if cfg.profile == Profile::HevcMain10 {
+        if cfg.profile.is_ten_bit() {
             return Err("RGBA input is 8-bit only".into());
+        }
+        if cfg.profile.codec() == Codec::Av1 {
+            return Err("AV1 takes planar pictures here".into());
         }
         Self::open(cfg, signal, true)
     }
@@ -268,7 +323,15 @@ impl Nvenc {
                 let max_kbps = if cfg.cbr { cfg.bitrate_kbps } else { cfg.max_bitrate_kbps.max(cfg.bitrate_kbps) };
                 hevc::main_tier_level(w, h, cfg.fps, max_kbps).and_then(hevc::level_code)
             }
+            (Codec::Av1, _) => None,
             (_, l) => l,
+        };
+        let (level, high_tier) = if codec == Codec::Av1 {
+            let max_kbps = if cfg.cbr { cfg.bitrate_kbps } else { cfg.max_bitrate_kbps.max(cfg.bitrate_kbps) };
+            let (idx, high) = av1::level_for(w, h, cfg.fps, max_kbps).ok_or_else(|| format!("{w}x{h} at {max_kbps} kbit/s is beyond the AV1 levels"))?;
+            (Some(idx), high)
+        } else {
+            (level, false)
         };
         let mut session = Session::open()?;
         let caps = session.caps(codec)?;
@@ -279,8 +342,9 @@ impl Nvenc {
         // NVENC wants a GOP longer than the B-frame pattern: HEVC with a keyframe every one or two
         // pictures is simply written without B-frames (H.264 keeps declining those, to the software encoder)
         let room_for_bframes = codec == Codec::H264 || cfg.keyint > 2;
-        let bframes = u32::from(cfg.bframes && cfg.profile != Profile::Baseline && caps.max_bframes >= 1 && room_for_bframes);
-        let ten_bit = cfg.profile == Profile::HevcMain10;
+        // AV1 is written without B-frames for now: its output order then is its decoding order
+        let bframes = u32::from(cfg.bframes && cfg.profile != Profile::Baseline && codec != Codec::Av1 && caps.max_bframes >= 1 && room_for_bframes);
+        let ten_bit = cfg.profile.is_ten_bit();
         let params = Params {
             codec,
             width: w,
@@ -292,28 +356,39 @@ impl Nvenc {
             gop: cfg.keyint.max(1),
             profile: match cfg.profile {
                 Profile::Baseline => 0,
-                Profile::Main | Profile::HevcMain | Profile::HevcMain10 => 1,
+                Profile::Main | Profile::HevcMain | Profile::HevcMain10 | Profile::Av1Main | Profile::Av1Main10 => 1,
                 Profile::High => 2,
             },
             ten_bit,
             rgba_input,
             signal: signal.clone(),
             level,
+            high_tier,
             sar: cfg.sar,
             bframes,
         };
         session.initialize(&params, RING)?;
-        let params = session.sequence_params()?;
-        let (vps, sps, pps, hvcc) = match codec {
-            Codec::H264 => {
+        let mut av1c = None;
+        let (vps, sps, pps, hvcc) = match (codec, level) {
+            (Codec::H264, _) => {
+                let params = session.sequence_params()?;
                 let (sps, pps) = split_parameter_sets(&params)?;
                 (Vec::new(), sps, pps, None)
             }
-            Codec::Hevc => {
+            (Codec::Hevc, _) => {
+                let params = session.sequence_params()?;
                 let (vps, sps, pps) = split_hevc_parameter_sets(&params)?;
                 // validated now: a stream whose parameter sets we cannot describe is a declined export
                 let record = hevc::hevc_config(&vps, &sps, &pps, (w, h), if ten_bit { 10 } else { 8 })?;
                 (vps, sps, pps, Some(record))
+            }
+            (Codec::Av1, level) => {
+                // The sequence header, when the driver can say it before the first picture; it is also in
+                // the key frames, so a driver that cannot (an error, or nothing) costs only the `av1C`'s
+                // configuration OBUs.
+                let header = session.sequence_params().ok().filter(|h| !h.is_empty());
+                av1c = Some(av1::av1_config(level.unwrap_or(0), high_tier, ten_bit, header.as_deref()));
+                (Vec::new(), Vec::new(), Vec::new(), None)
             }
         };
         let slots = session.slots();
@@ -324,6 +399,7 @@ impl Nvenc {
             sps,
             pps,
             hvcc,
+            av1c,
             delay: bframes,
             free: (0..slots).rev().collect(),
             pending: VecDeque::new(),
@@ -353,6 +429,11 @@ impl Nvenc {
     /// The `hvcC` record of an HEVC stream (`None` for H.264).
     pub fn hevc_config(&self) -> Option<&HevcConfig> {
         self.hvcc.as_ref()
+    }
+
+    /// The `av1C` record of an AV1 stream (`None` for H.264 and HEVC).
+    pub fn av1_config(&self) -> Option<&Av1Config> {
+        self.av1c.as_ref()
     }
 
     /// Frames the decoding time runs behind the presentation time (B-frame reordering).
@@ -479,11 +560,17 @@ impl Nvenc {
         let r = self.session.read(slot);
         self.free.push(slot);
         let o = r?;
-        let data = annex_b_to_length_prefixed_for(self.codec, &o.data)?;
+        let (data, key) = if self.codec == Codec::Av1 {
+            // OBUs, not NAL units: a sample without the temporal delimiter, a key frame where the encoder repeated the sequence header
+            let (data, sequence_header) = av1::sample_from_packet(&o.data)?;
+            (data, o.pic_type == ffi::NV_ENC_PIC_TYPE_IDR || sequence_header)
+        } else {
+            (annex_b_to_length_prefixed_for(self.codec, &o.data)?, o.pic_type == ffi::NV_ENC_PIC_TYPE_IDR)
+        };
         let k = self.emitted;
         self.emitted = self.emitted.saturating_add(1);
         let pts = i64::try_from(o.pts).unwrap_or(i64::MAX);
-        Ok(Packet { data, key: o.pic_type == ffi::NV_ENC_PIC_TYPE_IDR, pts, dts: k.saturating_sub(i64::from(self.delay)) })
+        Ok(Packet { data, key, pts, dts: k.saturating_sub(i64::from(self.delay)) })
     }
 }
 
@@ -585,8 +672,8 @@ fn fill_p010_packed(l: Locked<'_>, p010: &[u8], w: usize, h: usize) {
 
 /// Why this GPU's encoder cannot take `cfg` (beyond its size limits), or `Ok`: Main 10 needs 10-bit support.
 fn check_caps(caps: &Caps, cfg: &Config) -> Result<(), String> {
-    if cfg.profile == Profile::HevcMain10 && !caps.ten_bit {
-        return Err("this GPU's encoder has no 10-bit (HEVC Main 10) support".into());
+    if cfg.profile.is_ten_bit() && !caps.ten_bit {
+        return Err("this GPU's encoder has no 10-bit support".into());
     }
     Ok(())
 }
@@ -632,6 +719,8 @@ pub fn nal_type(codec: Codec, nal: &[u8]) -> Option<u8> {
             [b, _, ..] => Some((b >> 1) & 0x3f),
             _ => None,
         },
+        // OBUs, not NAL units: see `av1::split_obus`
+        Codec::Av1 => None,
     }
 }
 
@@ -639,6 +728,9 @@ pub fn nal_type(codec: Codec, nal: &[u8]) -> Option<u8> {
 /// VPS / SPS / PPS / AUD (32 to 35) and end-of-sequence / end-of-bitstream markers (36, 37), since
 /// the file is one coded video sequence. A NAL unit too short for its header is dropped.
 pub fn annex_b_to_length_prefixed_for(codec: Codec, data: &[u8]) -> Result<Vec<u8>, String> {
+    if codec == Codec::Av1 {
+        return Err("AV1 has OBUs, not NAL units".into());
+    }
     let nals = annex_b_nals(data);
     if nals.is_empty() {
         return Err("the encoder produced no NAL units".into());
@@ -649,6 +741,7 @@ pub fn annex_b_to_length_prefixed_for(codec: Codec, data: &[u8]) -> Result<Vec<u
             (_, None) => true,
             (Codec::H264, Some(t)) => matches!(t, 7..=9),
             (Codec::Hevc, Some(t)) => matches!(t, 32..=37),
+            (Codec::Av1, Some(_)) => true,
         };
         if dropped {
             continue;

@@ -9,20 +9,24 @@ use std::sync::OnceLock;
 
 use super::device::Device;
 use super::ffi::{
-    CreateInstanceFn, Guid, H264_OUTPUT_AUD, H264_REPEAT_SPSPPS, HEVC_CHROMA_FORMAT_MASK, HEVC_CHROMA_FORMAT_SHIFT, HEVC_DISABLE_SPSPPS,
-    HEVC_ENABLE_INTRA_REFRESH, HEVC_OUTPUT_AUD, HEVC_PIXEL_BIT_DEPTH_MASK, HEVC_PIXEL_BIT_DEPTH_SHIFT, HEVC_REPEAT_SPSPPS, Handle, MaxSupportedVersionFn,
-    NV_ENC_BUFFER_FORMAT_ABGR, NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_BUFFER_FORMAT_YUV420_10BIT, NV_ENC_CAPS_HEIGHT_MAX, NV_ENC_CAPS_HEIGHT_MIN,
-    NV_ENC_CAPS_NUM_MAX_BFRAMES, NV_ENC_CAPS_PARAM, NV_ENC_CAPS_PARAM_VER, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE, NV_ENC_CAPS_WIDTH_MAX, NV_ENC_CAPS_WIDTH_MIN,
+    AV1_CHROMA_FORMAT_MASK, AV1_CHROMA_FORMAT_SHIFT, AV1_DISABLE_SEQ_HDR, AV1_ENABLE_BITSTREAM_PADDING, AV1_ENABLE_CUSTOM_TILE_CONFIG, AV1_ENABLE_FILM_GRAIN,
+    AV1_ENABLE_INTRA_REFRESH, AV1_ENABLE_TIMING_INFO, AV1_INPUT_BIT_DEPTH_MASK, AV1_INPUT_BIT_DEPTH_SHIFT, AV1_OUTPUT_ANNEX_B, AV1_PIXEL_BIT_DEPTH_MASK,
+    AV1_PIXEL_BIT_DEPTH_SHIFT, AV1_REPEAT_SEQ_HDR, CreateInstanceFn, Guid, H264_OUTPUT_AUD, H264_REPEAT_SPSPPS, HEVC_CHROMA_FORMAT_MASK,
+    HEVC_CHROMA_FORMAT_SHIFT, HEVC_DISABLE_SPSPPS, HEVC_ENABLE_INTRA_REFRESH, HEVC_OUTPUT_AUD, HEVC_PIXEL_BIT_DEPTH_MASK, HEVC_PIXEL_BIT_DEPTH_SHIFT,
+    HEVC_REPEAT_SPSPPS, Handle, MaxSupportedVersionFn, NV_ENC_AV1_PART_SIZE_AUTOSELECT, NV_ENC_AV1_PROFILE_MAIN_GUID, NV_ENC_BUFFER_FORMAT_ABGR,
+    NV_ENC_BUFFER_FORMAT_NV12, NV_ENC_BUFFER_FORMAT_YUV420_10BIT, NV_ENC_CAPS_HEIGHT_MAX, NV_ENC_CAPS_HEIGHT_MIN, NV_ENC_CAPS_NUM_MAX_BFRAMES,
+    NV_ENC_CAPS_PARAM, NV_ENC_CAPS_PARAM_VER, NV_ENC_CAPS_SUPPORT_10BIT_ENCODE, NV_ENC_CAPS_WIDTH_MAX, NV_ENC_CAPS_WIDTH_MIN, NV_ENC_CODEC_AV1_GUID,
     NV_ENC_CODEC_H264_GUID, NV_ENC_CODEC_HEVC_GUID, NV_ENC_CONFIG, NV_ENC_CONFIG_VER, NV_ENC_CREATE_BITSTREAM_BUFFER, NV_ENC_CREATE_BITSTREAM_BUFFER_VER,
     NV_ENC_CREATE_INPUT_BUFFER, NV_ENC_CREATE_INPUT_BUFFER_VER, NV_ENC_ERR_NEED_MORE_INPUT, NV_ENC_H264_ENTROPY_CODING_MODE_CABAC,
     NV_ENC_H264_PROFILE_BASELINE_GUID, NV_ENC_H264_PROFILE_HIGH_GUID, NV_ENC_H264_PROFILE_MAIN_GUID, NV_ENC_HEVC_CUSIZE_AUTOSELECT,
     NV_ENC_HEVC_PROFILE_MAIN_GUID, NV_ENC_HEVC_PROFILE_MAIN10_GUID, NV_ENC_INITIALIZE_PARAMS, NV_ENC_INITIALIZE_PARAMS_VER, NV_ENC_LEVEL_AUTOSELECT,
-    NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_LOCK_INPUT_BUFFER, NV_ENC_LOCK_INPUT_BUFFER_VER, NV_ENC_MEMORY_HEAP_SYSMEM_CACHED,
-    NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_RC_CBR, NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_EOS,
-    NV_ENC_PIC_PARAMS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PRESET_CONFIG, NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P5_GUID,
-    NV_ENC_RC_PARAMS_VER, NV_ENC_SEI_PAYLOAD, NV_ENC_SEQUENCE_PARAM_PAYLOAD, NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER, NV_ENC_SUCCESS, NV_ENC_TIER_HEVC_MAIN,
-    NV_ENC_TUNING_INFO_HIGH_QUALITY, NV_ENC_VUI_COLOR_PRIMARIES_BT709, NV_ENC_VUI_MATRIX_COEFFS_BT709, NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709,
-    NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED, NV_ENCODE_API_FUNCTION_LIST, NV_ENCODE_API_FUNCTION_LIST_VER, NVENCAPI_VERSION, NvStatus,
+    NV_ENC_LEVEL_AV1_AUTOSELECT, NV_ENC_LOCK_BITSTREAM, NV_ENC_LOCK_BITSTREAM_VER, NV_ENC_LOCK_INPUT_BUFFER, NV_ENC_LOCK_INPUT_BUFFER_VER,
+    NV_ENC_MEMORY_HEAP_SYSMEM_CACHED, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS, NV_ENC_OPEN_ENCODE_SESSION_EX_PARAMS_VER, NV_ENC_PARAMS_RC_CBR,
+    NV_ENC_PARAMS_RC_VBR, NV_ENC_PIC_FLAG_EOS, NV_ENC_PIC_PARAMS, NV_ENC_PIC_PARAMS_VER, NV_ENC_PIC_STRUCT_FRAME, NV_ENC_PRESET_CONFIG,
+    NV_ENC_PRESET_CONFIG_VER, NV_ENC_PRESET_P5_GUID, NV_ENC_RC_PARAMS_VER, NV_ENC_SEI_PAYLOAD, NV_ENC_SEQUENCE_PARAM_PAYLOAD,
+    NV_ENC_SEQUENCE_PARAM_PAYLOAD_VER, NV_ENC_SUCCESS, NV_ENC_TIER_AV1_0, NV_ENC_TIER_AV1_1, NV_ENC_TIER_HEVC_MAIN, NV_ENC_TUNING_INFO_HIGH_QUALITY,
+    NV_ENC_VUI_COLOR_PRIMARIES_BT709, NV_ENC_VUI_MATRIX_COEFFS_BT709, NV_ENC_VUI_TRANSFER_CHARACTERISTIC_BT709, NV_ENC_VUI_VIDEO_FORMAT_UNSPECIFIED,
+    NV_ENCODE_API_FUNCTION_LIST, NV_ENCODE_API_FUNCTION_LIST_VER, NVENCAPI_VERSION, NvStatus,
 };
 
 /// The driver's entry points (loaded once).
@@ -106,6 +110,7 @@ fn load() -> Result<Api, String> {
 pub enum Codec {
     H264,
     Hevc,
+    Av1,
 }
 
 impl Codec {
@@ -113,6 +118,7 @@ impl Codec {
         match self {
             Codec::H264 => NV_ENC_CODEC_H264_GUID,
             Codec::Hevc => NV_ENC_CODEC_HEVC_GUID,
+            Codec::Av1 => NV_ENC_CODEC_AV1_GUID,
         }
     }
 }
@@ -163,14 +169,16 @@ pub struct Params {
     pub gop: u32,
     /// H.264 only: 0 baseline, 1 main, 2 high (HEVC is Main, or Main 10 with `ten_bit`).
     pub profile: u8,
-    /// HEVC Main 10: 10-bit 4:2:0 pictures (P010), otherwise 8-bit (NV12).
+    /// HEVC Main 10 or 10-bit AV1: 10-bit 4:2:0 pictures (P010), otherwise 8-bit (NV12).
     pub ten_bit: bool,
     /// 8-bit only: pictures go in as packed RGBA (ABGR) and NVENC converts them to 4:2:0 on the GPU.
     pub rgba_input: bool,
-    /// HEVC: the VUI colour description and the SEI messages of every IDR picture (H.264 keeps BT.709).
+    /// HEVC and AV1: the colour description (the SEI messages of every IDR picture are HEVC's; H.264 keeps BT.709).
     pub signal: Signal,
-    /// The codec's own level code: `level × 10` for H.264, `level × 30` for HEVC.
+    /// The codec's own level code: `level × 10` for H.264, `level × 30` for HEVC, `seq_level_idx` for AV1.
     pub level: Option<u8>,
+    /// AV1: the High tier (the Main tier otherwise, and for the other codecs).
+    pub high_tier: bool,
     pub sar: Option<(u32, u32)>,
     /// B-frames between references (0 or 1).
     pub bframes: u32,
@@ -309,7 +317,12 @@ impl Session {
                 let mut v = 0i32;
                 let s = f(self.enc, codec.guid(), &mut p, &mut v);
                 if s != NV_ENC_SUCCESS {
-                    return Err(status(if codec == Codec::Hevc { "querying the HEVC encoder" } else { "querying the encoder" }, s, self.enc, self.api));
+                    let what = match codec {
+                        Codec::Hevc => "querying the HEVC encoder",
+                        Codec::Av1 => "querying the AV1 encoder",
+                        Codec::H264 => "querying the encoder",
+                    };
+                    return Err(status(what, s, self.enc, self.api));
                 }
                 Ok(v.max(0) as u32)
             }
@@ -326,8 +339,8 @@ impl Session {
     /// Configure the encoder (preset P5, high quality tuning, the settings' rate control) and
     /// create `ring` pairs of input / output buffers.
     pub fn initialize(&mut self, p: &Params, ring: usize) -> Result<(), String> {
-        if p.ten_bit && p.codec != Codec::Hevc {
-            return Err("10-bit encoding is HEVC Main 10 here".into());
+        if p.ten_bit && p.codec == Codec::H264 {
+            return Err("10-bit encoding is HEVC Main 10 or AV1 here".into());
         }
         if !p.signal.sei.is_empty() && p.codec != Codec::Hevc {
             return Err("SEI messages are written for HEVC only".into());
@@ -367,6 +380,7 @@ impl Session {
             cfg.profileGUID = match (p.codec, p.profile) {
                 (Codec::Hevc, _) if p.ten_bit => NV_ENC_HEVC_PROFILE_MAIN10_GUID,
                 (Codec::Hevc, _) => NV_ENC_HEVC_PROFILE_MAIN_GUID,
+                (Codec::Av1, _) => NV_ENC_AV1_PROFILE_MAIN_GUID,
                 (Codec::H264, 0) => NV_ENC_H264_PROFILE_BASELINE_GUID,
                 (Codec::H264, 1) => NV_ENC_H264_PROFILE_MAIN_GUID,
                 (Codec::H264, _) => NV_ENC_H264_PROFILE_HIGH_GUID,
@@ -401,6 +415,48 @@ impl Session {
                     vui.timingInfoPresentFlag = 1;
                     vui.numUnitInTicks = p.fps.1;
                     vui.timeScale = p.fps.0.saturating_mul(2);
+                }
+                Codec::Av1 => {
+                    let a = &mut cfg.encodeCodecConfig.av1Config;
+                    // the level and tier are chosen by the caller (they go in the `av1C` record)
+                    a.level = p.level.map_or(NV_ENC_LEVEL_AV1_AUTOSELECT, u32::from);
+                    a.tier = if p.high_tier { NV_ENC_TIER_AV1_1 } else { NV_ENC_TIER_AV1_0 };
+                    a.minPartSize = NV_ENC_AV1_PART_SIZE_AUTOSELECT;
+                    a.maxPartSize = NV_ENC_AV1_PART_SIZE_AUTOSELECT;
+                    a.idrPeriod = p.gop.max(1);
+                    // The sequence header goes in front of every key frame (that marks the sync samples), in
+                    // low-overhead OBUs, without timing information (the container carries the time), 4:2:0 at 8
+                    // or 10 bits from input of the same depth. No tiles or film grain of our own.
+                    a.flags &= !(AV1_OUTPUT_ANNEX_B
+                        | AV1_ENABLE_TIMING_INFO
+                        | AV1_DISABLE_SEQ_HDR
+                        | AV1_ENABLE_INTRA_REFRESH
+                        | AV1_ENABLE_BITSTREAM_PADDING
+                        | AV1_ENABLE_CUSTOM_TILE_CONFIG
+                        | AV1_ENABLE_FILM_GRAIN
+                        | AV1_CHROMA_FORMAT_MASK
+                        | AV1_INPUT_BIT_DEPTH_MASK
+                        | AV1_PIXEL_BIT_DEPTH_MASK);
+                    a.flags |= AV1_REPEAT_SEQ_HDR | (1 << AV1_CHROMA_FORMAT_SHIFT);
+                    if p.ten_bit {
+                        a.flags |= (2 << AV1_INPUT_BIT_DEPTH_SHIFT) | (2 << AV1_PIXEL_BIT_DEPTH_SHIFT);
+                    }
+                    a.maxNumRefFramesInDPB = 0;
+                    a.numTileColumns = 0;
+                    a.numTileRows = 0;
+                    a.tileWidths = std::ptr::null_mut();
+                    a.tileHeights = std::ptr::null_mut();
+                    a.filmGrainParams = std::ptr::null_mut();
+                    a.maxTemporalLayersMinus1 = 0;
+                    a.colorPrimaries = u32::from(p.signal.primaries);
+                    a.transferCharacteristics = u32::from(p.signal.transfer);
+                    a.matrixCoefficients = u32::from(p.signal.matrix);
+                    // studio swing; the chroma sample position is left unsigned like the HEVC and H.264 streams'
+                    a.colorRange = 0;
+                    a.chromaSamplePosition = 0;
+                    a.useBFramesAsRef = 0;
+                    a.numFwdRefs = 0;
+                    a.numBwdRefs = 0;
                 }
                 Codec::Hevc => {
                     let h = &mut cfg.encodeCodecConfig.hevcConfig;

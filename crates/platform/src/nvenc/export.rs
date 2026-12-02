@@ -96,6 +96,15 @@ impl VideoEncoder for NvencEncoder {
                 self.signal.apply_to(&mut e, false);
                 e
             }
+            Codec::Av1 => {
+                // `Nvenc::new` built the record (level, tier, bit depth); the sequence header is in the samples
+                let cfg = self.enc.av1_config().cloned().unwrap_or_else(|| super::av1::av1_config(0, false, false, None));
+                // the colour description is in the sequence header; the container gets the same, and for PQ the
+                // static metadata the stream has no OBU for here (`colr`, `mdcv`, `clli`)
+                let mut e = SampleEntry::av1(cfg, w, h);
+                self.signal.apply_to(&mut e, false);
+                e
+            }
         }
     }
 
@@ -164,9 +173,11 @@ impl VideoEncoder for NvencEncoder {
 /// Why NVENC does not take this export (the software encoder does, for H.264), or the encoder's
 /// configuration.
 fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> std::result::Result<Config, String> {
-    let hevc = format == Format::Hevc;
+    let av1 = format == Format::Av1;
+    // the codecs with a 10-bit mode, written the same way (BT.709 SDR or BT.2020 PQ / HLG, no two-pass, no CRF)
+    let hevc = format == Format::Hevc || av1;
     if !(format == Format::H264 || hevc) || s.format.is_mxf() {
-        return Err("only MP4 / MOV H.264 and H.265 exports".into());
+        return Err("only MP4 / MOV H.264, H.265 and MP4 AV1 exports".into());
     }
     let hdr = s.signal.is_hdr();
     if hdr && !hevc {
@@ -215,6 +226,8 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
         cbr: s.bitrate_mode == BitrateMode::Cbr,
         keyint: s.keyframe_distance.filter(|k| *k > 0).unwrap_or_else(|| (f64::from(fps.0) / f64::from(fps.1) * 2.0).round().max(1.0) as u32),
         profile: match (hevc, s.h264_profile) {
+            (true, _) if av1 && hdr => Profile::Av1Main10,
+            (true, _) if av1 => Profile::Av1Main,
             (true, _) if hdr => Profile::HevcMain10,
             (true, _) => Profile::HevcMain,
             (false, H264Profile::Baseline) => Profile::Baseline,
@@ -223,7 +236,7 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
             // 10-bit H.264 and all-intra streams are the built-in encoder's
             (false, H264Profile::High10) => return Err("High 10".into()),
         },
-        // the H.264 level setting means nothing for H.265: the encoder picks the level
+        // the H.264 level setting means nothing for H.265 (the encoder picks the level) or AV1 (chosen from the picture and bitrate)
         level: if hevc { None } else { s.h264_level },
         sar: s.pixel_aspect,
         bframes: true,
@@ -232,9 +245,9 @@ fn config(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -
 
 /// The Export encoder factory (see the module documentation).
 pub fn factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<Result<Box<dyn VideoEncoder>>> {
-    if format == Format::Hevc {
-        // H.265 through NVENC is Windows-only for now; on Linux this backend takes H.264 only
-        return if cfg!(target_os = "windows") { hevc_factory(w, h, rate, s) } else { None };
+    if format == Format::Hevc || format == Format::Av1 {
+        // H.265 and AV1 through NVENC are Windows-only for now; on Linux this backend takes H.264 only
+        return if cfg!(target_os = "windows") { hevc_factory(format, w, h, rate, s) } else { None };
     }
     factory_with(format, w, h, rate, s, |cfg| open(cfg, &Signal::default()))
 }
@@ -242,9 +255,9 @@ pub fn factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettin
 /// Open the encoder for `cfg`. An 8-bit one takes the export's RGBA pictures as they are and converts
 /// them on the GPU, which keeps the RGB → 4:2:0 conversion off the CPU (where it competes with the
 /// render of the next frames); where the driver refuses RGB input, it takes the CPU's 4:2:0 as before.
-/// Main 10 takes its 10-bit planes.
+/// Main 10 takes its 10-bit planes, and AV1 its planes (8-bit or 10-bit).
 fn open(cfg: &Config, signal: &Signal) -> std::result::Result<Nvenc, String> {
-    if cfg.profile == Profile::HevcMain10 {
+    if cfg.profile.is_ten_bit() || cfg.profile.codec() == Codec::Av1 {
         return Nvenc::with_signal(cfg, signal);
     }
     Nvenc::with_rgba_input(cfg, signal).or_else(|why| {
@@ -283,26 +296,32 @@ fn factory_with(
     }
 }
 
-/// The H.265 side of [`factory`]: FilmCraft's only HEVC encoder on Windows, so the Hardware encoding toggle
-/// does not apply and a request NVENC cannot take is an error, not a fall-through.
-fn hevc_factory(w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<Result<Box<dyn VideoEncoder>>> {
+/// The H.265 and AV1 side of [`factory`]: FilmCraft's only encoder for them on Windows, so the Hardware
+/// encoding toggle does not apply and a request NVENC cannot take is an error, not a fall-through.
+fn hevc_factory(format: Format, w: u32, h: u32, rate: FrameRate, s: &ExportSettings) -> Option<Result<Box<dyn VideoEncoder>>> {
+    let (name, available): (&str, fn() -> bool) = if format == Format::Av1 { ("AV1", super::av1_available) } else { ("H.265", super::hevc_available) };
     let declined = |why: &str| {
-        log::info!("hardware H.265 encoding declined: {why}");
+        log::info!("hardware {name} encoding declined: {why}");
         filmcraft_export::note_hw_encode_declined();
-        Some(Err(ExportError::Unsupported(format!("H.265 export with NVENC: {why}"))))
+        Some(Err(ExportError::Unsupported(format!("{name} export with NVENC: {why}"))))
     };
-    let cfg = match config(Format::Hevc, w, h, rate, s) {
+    let cfg = match config(format, w, h, rate, s) {
         Ok(c) => c,
         Err(why) => return declined(&why),
     };
-    match open(&cfg, &nvenc_signal(&s.signal)) {
+    let mut signal = nvenc_signal(&s.signal);
+    if format == Format::Av1 {
+        // HDR10 static metadata is SEI in HEVC; the AV1 stream has none of that (the container carries it)
+        signal.sei.clear();
+    }
+    match open(&cfg, &signal) {
         Ok(enc) => {
             filmcraft_export::note_hw_encode_session();
             Some(Ok(Box::new(new_encoder(enc, w, h, rate, s.signal))))
         }
-        // no HEVC encoder here at all: not a hardware attempt, the export's own "encoder not available" error
-        Err(why) if !super::hevc_available() => {
-            log::info!("no hardware H.265 encoder: {why}");
+        // no such encoder here at all: not a hardware attempt, the export's own "encoder not available" error
+        Err(why) if !available() => {
+            log::info!("no hardware {name} encoder: {why}");
             None
         }
         Err(why) => declined(&why),
@@ -363,6 +382,29 @@ mod tests {
         assert_eq!(composition_offset(i64::MAX, i64::MIN, 1001), i32::MAX);
         assert_eq!(composition_offset(i64::MIN, i64::MAX, 1001), i32::MIN);
         assert_eq!(composition_offset(1 << 40, 0, 1), i32::MAX);
+    }
+
+    #[test]
+    fn av1_is_written_like_hevc_with_its_own_profiles() {
+        let ok = ExportSettings { format: Format::Av1, bitrate_kbps: 4000, ..Default::default() };
+        let sdr = config(Format::Av1, 1280, 720, FrameRate::FPS_24, &ok).unwrap();
+        assert_eq!((sdr.profile, sdr.level), (Profile::Av1Main, None));
+        for signal in [ColorSignal::PQ, ColorSignal::HLG] {
+            let hdr = ExportSettings { signal, ..ok.clone() };
+            assert_eq!(config(Format::Av1, 1280, 720, FrameRate::FPS_24, &hdr).unwrap().profile, Profile::Av1Main10);
+        }
+        for (what, s) in [
+            ("an unwritable colour signal", ExportSettings { signal: ColorSignal { primaries: 9, transfer: 1, matrix: 1 }, ..ok.clone() }),
+            ("two-pass", ExportSettings { bitrate_mode: BitrateMode::Vbr2Pass, ..ok.clone() }),
+            ("CRF", ExportSettings { bitrate_mode: BitrateMode::Crf, ..ok.clone() }),
+            ("interlaced", ExportSettings { field_order: FieldOrder::UpperFirst, ..ok.clone() }),
+            ("non-square pixels", ExportSettings { pixel_aspect: Some((4, 3)), ..ok.clone() }),
+        ] {
+            assert!(config(Format::Av1, 1280, 720, FrameRate::FPS_24, &s).is_err(), "{what}");
+        }
+        // the hardware toggle is not NVENC's to honour: AV1 has no software encoder
+        let off = ExportSettings { hardware_encoding: HardwareEncoding::Off, ..ok };
+        assert!(config(Format::Av1, 1280, 720, FrameRate::FPS_24, &off).is_ok());
     }
 
     #[test]

@@ -9,7 +9,9 @@
 > computer. This fork writes a bit more into that same file: when an export starts and finishes it
 > records speed, how many frames the GPU or the CPU handled, and video-decoding statistics (counts and
 > timings only, no picture or audio content). The additions are `log::info!` lines in
-> `crates/export/src/job.rs`. They exist to find out why exports are slow. This fork adds no code that
+> `crates/export/src/job.rs`. They exist to find out why exports are slow. The finished-export line
+> is also kept in `exports.log` in the same folder, which a restart does not replace, and the log file
+> is created again if it is deleted while the app runs. This fork adds no code that
 > sends the log or any data anywhere; it stays in the logs folder. Log files can still contain your
 > Windows user name and file paths, so read one before posting it publicly.
 >

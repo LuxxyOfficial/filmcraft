@@ -36,6 +36,13 @@ pub const LOG_FILE: &str = "filmcraft.log";
 pub const LOG_DIR: &str = "Logs";
 /// How many previous logs are kept (`filmcraft.1.log` … `filmcraft.<KEEP>.log`).
 pub const KEEP: usize = 2;
+/// Finished exports are also appended to this file in the log directory, which no launch rotates
+/// away, so the speed of a long export is still on record after the app has been restarted.
+pub const HISTORY_FILE: &str = "exports.log";
+/// The export history moves to `exports.1.log` at the start of a run once it is this big.
+pub const MAX_HISTORY_BYTES: u64 = 512 * 1024;
+/// How often a running app checks that its log file still exists.
+const RECHECK: std::time::Duration = std::time::Duration::from_secs(2);
 /// The log file stops growing past this size (a runaway warning can't fill the disk).
 pub const MAX_FILE_BYTES: u64 = 16 * 1024 * 1024;
 /// Records kept in memory until the log file is attached.
@@ -147,6 +154,15 @@ pub fn rotate(dir: &Path) -> std::io::Result<(PathBuf, File)> {
     Ok((path, file))
 }
 
+/// Open the export history in `dir` for appending, first moving a big one aside.
+fn open_history(dir: &Path) -> Option<File> {
+    let path = dir.join(HISTORY_FILE);
+    if std::fs::metadata(&path).is_ok_and(|m| m.len() > MAX_HISTORY_BYTES) {
+        let _ = std::fs::rename(&path, dir.join("exports.1.log"));
+    }
+    std::fs::OpenOptions::new().create(true).append(true).open(path).ok()
+}
+
 /// One formatted log line: `<timestamp> <LEVEL> [<thread>] <target>: <message>\n`.
 pub fn format_line(ts: &str, level: log::Level, thread: &str, target: &str, message: &str) -> String {
     let message = message.strip_suffix('\n').unwrap_or(message);
@@ -164,11 +180,15 @@ pub struct Sink {
     written: u64,
     max_bytes: u64,
     capped: bool,
+    /// The log file's path, when it is a real file (see [`Sink::set_path`]).
+    path: Option<PathBuf>,
+    last_check: Option<std::time::Instant>,
+    history: Option<File>,
 }
 
 impl Sink {
     pub fn new(max_bytes: u64) -> Sink {
-        Sink { file: None, pending: Vec::new(), dropped: 0, written: 0, max_bytes, capped: false }
+        Sink { file: None, pending: Vec::new(), dropped: 0, written: 0, max_bytes, capped: false, path: None, last_check: None, history: None }
     }
 
     /// Append `line` to the file, or keep it until [`Sink::attach`].
@@ -200,6 +220,49 @@ impl Sink {
         }
     }
 
+    /// The path of the attached file. While the app runs, the file is checked every few seconds
+    /// and made again when it has gone (deleted or moved while FilmCraft ran, which Windows
+    /// allows), so the lines written after that are not lost to a file nobody can open.
+    pub fn set_path(&mut self, path: PathBuf) {
+        self.path = Some(path);
+    }
+
+    /// Where finished exports are also written ([`HISTORY_FILE`]).
+    pub fn set_history(&mut self, file: File) {
+        self.history = Some(file);
+    }
+
+    /// Append one line to the export history; a file that can't be written is dropped.
+    pub fn write_history(&mut self, line: &str) {
+        if let Some(f) = self.history.as_mut()
+            && f.write_all(line.as_bytes()).is_err()
+        {
+            self.history = None;
+        }
+    }
+
+    fn recheck(&mut self) {
+        let Some(path) = self.path.clone() else { return };
+        let now = std::time::Instant::now();
+        if self.last_check.is_some_and(|t| now.duration_since(t) < RECHECK) {
+            return;
+        }
+        self.last_check = Some(now);
+        if path.exists() {
+            return;
+        }
+        match std::fs::OpenOptions::new().create(true).append(true).open(&path) {
+            Ok(mut f) => {
+                let note = "the log file was removed while FilmCraft was running; this is a new file, the lines before it are gone\n";
+                self.written = u64::try_from(note.len()).unwrap_or(0);
+                if f.write_all(note.as_bytes()).is_ok() {
+                    self.file = Some(f);
+                }
+            }
+            Err(_) => self.path = None,
+        }
+    }
+
     /// No file will come: drop the kept lines and keep none from now on.
     pub fn close(&mut self) {
         self.file = None;
@@ -211,6 +274,7 @@ impl Sink {
         if self.capped {
             return;
         }
+        self.recheck();
         let Some(file) = self.file.as_mut() else { return };
         let len = u64::try_from(line.len()).unwrap_or(u64::MAX);
         let text = if self.written.saturating_add(len) > self.max_bytes {
@@ -246,7 +310,12 @@ impl AppLogger {
     pub fn attach_dir(&self, dir: &Path) -> Result<PathBuf, String> {
         match rotate(dir) {
             Ok((path, file)) => {
-                self.sink.lock().unwrap_or_else(PoisonError::into_inner).attach(file);
+                let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+                sink.attach(file);
+                sink.set_path(path.clone());
+                if let Some(h) = open_history(dir) {
+                    sink.set_history(h);
+                }
                 Ok(path)
             }
             Err(e) => {
@@ -273,11 +342,17 @@ impl log::Log for AppLogger {
         }
         // Format before taking the lock, so the lock covers one write only.
         let thread = std::thread::current();
-        let line = format_line(&timestamp(SystemTime::now()), record.level(), thread.name().unwrap_or("?"), record.target(), &record.args().to_string());
+        let message = record.args().to_string();
+        let line = format_line(&timestamp(SystemTime::now()), record.level(), thread.name().unwrap_or("?"), record.target(), &message);
         if self.stderr {
             let _ = std::io::stderr().write_all(line.as_bytes());
         }
-        self.sink.lock().unwrap_or_else(PoisonError::into_inner).write(&line);
+        let mut sink = self.sink.lock().unwrap_or_else(PoisonError::into_inner);
+        sink.write(&line);
+        // a finished export also goes to the history that outlives restarts
+        if record.target() == "filmcraft_export::job" && message.starts_with("export done") {
+            sink.write_history(&line);
+        }
     }
 
     fn flush(&self) {}
@@ -316,6 +391,42 @@ mod tests {
 
     fn record(logger: &AppLogger, level: log::Level, target: &'static str, msg: &'static str) {
         logger.log(&log::Record::builder().level(level).target(target).args(format_args!("{msg}")).build());
+    }
+
+    #[test]
+    fn a_log_file_deleted_while_running_is_made_again() {
+        let dir = temp_dir("vanish");
+        let logger = AppLogger::new(Filter::parse("info"), false);
+        let path = logger.attach_dir(&dir).expect("attach");
+        record(&logger, log::Level::Info, "filmcraft", "line one");
+        std::fs::remove_file(&path).expect("remove");
+        // the check runs every few seconds: let the next record be due
+        logger.sink.lock().unwrap().last_check = None;
+        record(&logger, log::Level::Info, "filmcraft", "after");
+        let text = read(&path);
+        assert!(text.contains("after"), "{text}");
+        assert!(!text.contains("line one"), "{text}");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn finished_exports_are_also_kept_in_a_file_every_run_appends_to() {
+        let dir = temp_dir("history");
+        {
+            let logger = AppLogger::new(Filter::parse("info"), false);
+            logger.attach_dir(&dir).expect("attach");
+            record(&logger, log::Level::Info, "filmcraft_export::job", "export done: 10 frames");
+            record(&logger, log::Level::Info, "filmcraft_export::job", "H.265 export: NVENC encoder");
+        }
+        {
+            let logger = AppLogger::new(Filter::parse("info"), false);
+            logger.attach_dir(&dir).expect("attach");
+            record(&logger, log::Level::Info, "filmcraft_export::job", "export done: 20 frames");
+        }
+        let history = read(&dir.join(HISTORY_FILE));
+        assert!(history.contains("10 frames") && history.contains("20 frames"), "{history}");
+        assert!(!history.contains("NVENC"), "{history}");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

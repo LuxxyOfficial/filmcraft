@@ -53,7 +53,7 @@ pub fn level_for(width: u32, height: u32, fps: (u32, u32), max_kbps: u32) -> Opt
 const OBU_SEQUENCE_HEADER: u8 = 1;
 const OBU_TEMPORAL_DELIMITER: u8 = 2;
 
-/// An encoder packet as one MP4 sample: the OBUs without the temporal delimiter (ISO BMFF carries
+/// An encoder packet as one MP4 sample (ISO/IEC 14496-12 with the AV1-ISOBMFF binding): the OBUs without the temporal delimiter (ISO BMFF carries
 /// the time in the container), and whether it holds a sequence header (the encoder repeats it with
 /// every key frame, so that is what a sync sample is). An error for OBUs that do not parse.
 pub fn sample_from_packet(data: &[u8]) -> Result<(Vec<u8>, bool), String> {

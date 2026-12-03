@@ -8,7 +8,9 @@ pub(super) fn waveform_zone_height(body_height: f32) -> f32 {
 }
 
 pub(super) fn draw_waveform(app: &mut FilmcraftApp, p: &egui::Painter, body: Rect, it: &TrackItem, col: Color32) {
-    let Some(peaks) = request_peaks(app, it.item, it.audio_stream) else { return };
+    // the stretch of the source this clip plays: all a very long source has peaks made for
+    let (a, b) = (it.source_time_at(it.start), it.source_time_at(it.start + it.duration));
+    let Some(peaks) = request_peaks(app, it.item, it.audio_stream, (a.min(b), a.max(b))) else { return };
     let pkey = (it.item, it.audio_stream);
     let spp = 256.0;
     let sr = 48_000.0;
@@ -182,29 +184,105 @@ pub(super) fn source_peaks(src: &dyn filmcraft_media::MediaSource, stream: usize
     out
 }
 
-/// Waveform peaks of audio stream `stream` of `item` (a clip's `audio_stream`).
-pub(crate) fn request_peaks(app: &mut FilmcraftApp, item: ItemId, stream: usize) -> Option<Arc<Vec<(f32, f32)>>> {
+/// Sources longer than this get peaks only for the stretches the timeline plays (and the source
+/// monitor shows), not the whole file: scanning the audio of a six-hour, 87 GB recording read all
+/// of it from the disk, and starved the preview of reads.
+pub(super) const WHOLE_SCAN_MAX: Tick = Tick(filmcraft_time::TICKS_PER_SECOND * 20 * 60);
+/// Audio read either side of a stretch, so a slight trim does not wait for new peaks.
+const SPAN_PAD_SECONDS: i64 = 5;
+
+/// Fill `out` (min, max per 256 samples at 48 kHz, index = bucket from the start of the source)
+/// for source samples `from..to`, growing it with silence as needed.
+pub(super) fn source_peaks_span(src: &dyn filmcraft_media::MediaSource, stream: usize, from: usize, to: usize, out: &mut Vec<(f32, f32)>) {
+    let sr = 48_000u32;
+    let to = to.min(MAX_PEAKS.saturating_mul(256));
+    let chunk = 48_000 * 4;
+    let mut s = from - from % 256;
+    while s < to {
+        let n = chunk.min(to - s);
+        match src.audio_stream(stream, s as i64, n, sr) {
+            Ok(buf) => {
+                let ch = buf.channels.first().cloned().unwrap_or_default();
+                for (k, c) in ch.chunks(256).enumerate() {
+                    let at = s / 256 + k;
+                    if out.len() <= at {
+                        out.resize(at + 1, (0.0, 0.0));
+                    }
+                    out[at] = c.iter().fold((0f32, 0f32), |(l, h), v| (l.min(*v), h.max(*v)));
+                }
+            }
+            Err(_) => break,
+        }
+        s += n;
+    }
+}
+
+/// Waveform peaks of audio stream `stream` of `item` (a clip's `audio_stream`), at least for the
+/// stretch `span` of the source. A source of up to [`WHOLE_SCAN_MAX`] is scanned whole; of a
+/// longer one only the stretches asked for are, and the rest of the peaks stay silent.
+pub(crate) fn request_peaks(app: &mut FilmcraftApp, item: ItemId, stream: usize, span: (Tick, Tick)) -> Option<Arc<Vec<(f32, f32)>>> {
     if app.session.project.sequence(item).is_some() {
         return request_sequence_peaks(app, item);
     }
     let pkey = (item, stream);
-    if let Some(p) = app.tl.peaks.lock().unwrap_or_else(|e| e.into_inner()).get(&pkey) {
-        return Some(p.clone());
-    }
+    let have = app.tl.peaks.lock().unwrap_or_else(|e| e.into_inner()).get(&pkey).cloned();
     // No source: try again on a later frame instead of leaving the item pending forever.
     let src = app.session.source(item)?;
+    let dur = src.info().duration;
+    let long = dur > WHOLE_SCAN_MAX;
+    // the buckets wanted: all of a short source, the padded stretch of a long one
+    let sr = 48_000i64;
+    let lo = (span.0.to_units_floor(sr) - SPAN_PAD_SECONDS * sr).max(0) as usize / 256;
+    let hi = ((span.1.to_units_floor(sr) + SPAN_PAD_SECONDS * sr).max(0) as usize).min(dur.to_units_floor(sr).max(0) as usize).div_ceil(256).max(lo);
+    if !long {
+        if have.is_some() {
+            return have;
+        }
+    } else if have.is_some() {
+        let covered = app.tl.peak_spans.lock().unwrap_or_else(|e| e.into_inner()).get(&pkey).is_some_and(|v| v.iter().any(|&(a, b)| a <= lo && hi <= b));
+        if covered {
+            return have;
+        }
+    }
     {
         let mut pend = app.tl.peaks_pending.lock().unwrap_or_else(|e| e.into_inner());
         if pend.contains(&pkey) {
-            return None;
+            return have;
         }
         pend.push(pkey);
     }
     let peaks = app.tl.peaks.clone();
     let pending = app.tl.peaks_pending.clone();
-    let dur = src.info().duration;
+    let spans = app.tl.peak_spans.clone();
+    let base = have.clone();
     let run = move || {
-        let out = source_peaks(&*src, stream, dur);
+        let started = std::time::Instant::now();
+        let out = if long {
+            let mut out = base.map(|b| (*b).clone()).unwrap_or_default();
+            source_peaks_span(&*src, stream, lo * 256, hi * 256, &mut out);
+            let mut sp = spans.lock().unwrap_or_else(|e| e.into_inner());
+            let v = sp.entry(pkey).or_default();
+            v.push((lo, hi));
+            v.sort_unstable();
+            let mut merged: Vec<(usize, usize)> = Vec::new();
+            for &(a, b) in v.iter() {
+                match merged.last_mut() {
+                    Some(l) if a <= l.1 => l.1 = l.1.max(b),
+                    _ => merged.push((a, b)),
+                }
+            }
+            *v = merged;
+            out
+        } else {
+            source_peaks(&*src, stream, dur)
+        };
+        log::info!(
+            "waveform peaks for item {} stream {stream}: {} s of a {} s source in {:.1} s",
+            item.0,
+            (hi - lo) * 256 / 48_000,
+            dur.seconds() as i64,
+            started.elapsed().as_secs_f64()
+        );
         peaks.lock().unwrap_or_else(|e| e.into_inner()).insert(pkey, Arc::new(out));
         pending.lock().unwrap_or_else(|e| e.into_inner()).retain(|i| *i != pkey);
     };
@@ -212,7 +290,7 @@ pub(crate) fn request_peaks(app: &mut FilmcraftApp, item: ItemId, stream: usize)
     std::thread::spawn(run);
     #[cfg(target_arch = "wasm32")]
     run();
-    None
+    have
 }
 
 #[cfg(test)]
@@ -227,5 +305,53 @@ mod tests {
         // a color matte has no audio, so the read stops at once; the duration is what must not allocate
         let src = GeneratorSource::new(Generator::ColorMatte { color: [0.0; 4] }, 16, 16, FrameRate::FPS_24, Tick(i64::MAX / 8));
         assert!(source_peaks(&src, 0, Tick(i64::MAX / 8)).len() <= MAX_PEAKS);
+    }
+
+    /// Audio that is loud in the first second of every minute, and a log of what was read.
+    struct Bursts {
+        info: filmcraft_media::MediaInfo,
+        reads: std::sync::Mutex<Vec<(i64, usize)>>,
+    }
+    impl filmcraft_media::MediaSource for Bursts {
+        fn info(&self) -> &filmcraft_media::MediaInfo {
+            &self.info
+        }
+        fn video_frame(&self, _: filmcraft_media::FrameRequest) -> filmcraft_media::Result<Arc<filmcraft_frame::VideoFrame>> {
+            Err(filmcraft_media::MediaError::Unsupported("video".into()))
+        }
+        fn audio(&self, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+            self.audio_stream(0, start, frames, rate)
+        }
+        fn audio_stream(&self, _: usize, start: i64, frames: usize, rate: u32) -> filmcraft_media::Result<filmcraft_frame::AudioBuffer> {
+            self.reads.lock().unwrap().push((start, frames));
+            let ch = (0..frames as i64).map(|i| if (start + i) % (60 * 48_000) < 48_000 { 0.5 } else { 0.0 }).collect();
+            Ok(filmcraft_frame::AudioBuffer { sample_rate: rate, channels: vec![ch] })
+        }
+    }
+
+    #[test]
+    fn peaks_of_a_stretch_of_a_long_source_read_only_that_stretch() {
+        let info = filmcraft_media::MediaInfo {
+            name: "long".into(),
+            kind: filmcraft_media::MediaKind::Movie,
+            duration: Tick(filmcraft_time::TICKS_PER_SECOND * 6 * 3600),
+            video: None,
+            audio_streams: Vec::new(),
+            container: String::new(),
+            start_timecode: None,
+            file_size: None,
+        };
+        let src = Bursts { info, reads: Default::default() };
+        let mut out = Vec::new();
+        // the 30 s from the five-hour mark, which holds the loud start of a minute (hour 5 = minute 300)
+        let from = 5 * 3600 * 48_000usize;
+        source_peaks_span(&src, 0, from, from + 30 * 48_000, &mut out);
+        let read: i64 = src.reads.lock().unwrap().iter().map(|r| r.1 as i64).sum();
+        assert!(read <= 31 * 48_000, "{read} samples were read for 30 s of peaks");
+        assert!(src.reads.lock().unwrap().iter().all(|r| r.0 >= from as i64), "nothing before the stretch is read");
+        let first = from / 256;
+        assert!(out[first].1 > 0.4, "the burst is where it belongs");
+        assert!(out[..first].iter().all(|p| *p == (0.0, 0.0)), "everything before the stretch stays silent");
+        assert!(out.len() <= first + 30 * 48_000 / 256 + 1);
     }
 }

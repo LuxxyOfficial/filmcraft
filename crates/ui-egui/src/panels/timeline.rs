@@ -101,6 +101,9 @@ pub struct TlState {
     snap_x: Option<f32>,
     pub peaks: Arc<Mutex<HashMap<PeakKey, Arc<Vec<(f32, f32)>>>>>,
     peaks_pending: Arc<Mutex<Vec<PeakKey>>>,
+    /// For a source too long to scan whole ([`waveforms::WHOLE_SCAN_MAX`]): the stretches of its
+    /// audio (in peak buckets) the cached peaks cover.
+    peak_spans: Arc<Mutex<HashMap<PeakKey, Vec<(usize, usize)>>>>,
     /// Nested sequences have waveforms too, of their mix. Unlike media a sequence changes: this is
     /// the content key (see [`sequence_audio_key`]) the cached peaks of each sequence were made
     /// from, and the key worked out for the session revision last seen.
@@ -124,9 +127,14 @@ impl TlState {
     /// Forget cached waveform peaks: they are keyed by item id, and ids repeat across projects
     /// (opening another project would otherwise show the old project's waveforms). Peak jobs
     /// still running finish into the old maps and are dropped.
+    pub fn forget_peak_spans(&mut self, item: ItemId) {
+        self.peak_spans.lock().unwrap_or_else(|e| e.into_inner()).retain(|(it, _), _| *it != item);
+    }
+
     pub fn reset_media_caches(&mut self) {
         self.peaks = Default::default();
         self.peaks_pending = Default::default();
+        self.peak_spans = Default::default();
         self.seq_peak_keys = Default::default();
         self.seq_keys_seen.clear();
         self.peak_max.clear();

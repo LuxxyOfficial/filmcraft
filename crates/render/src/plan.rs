@@ -318,43 +318,50 @@ fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, opts: RenderOp
 
 /// Why the frame at `t` is composited on the CPU, for the log: None when the compositor draws it.
 /// `opts` as `plan_frame` was asked.
-pub fn cpu_frame_reason(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOptions, caps: DeviceCaps) -> Option<&'static str> {
+pub fn cpu_frame_reason(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOptions, caps: DeviceCaps) -> Option<String> {
     let seq = project.sequence(seq_id)?;
     if !whole_frame_on_cpu(project, seq, t, opts, caps) {
         return None;
     }
     if !layered_at(project, seq, t, opts.scale, caps) {
-        return Some("an adjustment layer or transition the GPU cannot run");
+        return Some("an adjustment layer or transition the GPU cannot run".into());
     }
     if !(opts.working_output || opts.display_on_gpu) {
-        return Some("the monitor converts to the display on the CPU");
+        return Some("the monitor converts to the display on the CPU".into());
     }
     if opts.captions && !(opts.display_on_gpu && seq.caption_tracks.is_empty()) {
-        return Some("captions");
+        return Some("captions".into());
     }
     for tr in seq.video_tracks.iter().filter(|tr| tr.enabled) {
         if tr.transitions.iter().any(|x| x.range().contains(t)) {
-            return Some("a transition");
+            return Some("a transition".into());
         }
         let Some(i) = tr.item_at(t).filter(|i| i.enabled) else { continue };
         let Some(p) = project.item(i.item) else { continue };
         if !matches!(p.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }) {
-            return Some("a nested sequence, graphic or adjustment layer");
+            return Some("a nested sequence, graphic or adjustment layer".into());
         }
         if i.has_opacity_masks() {
-            return Some("a mask");
+            return Some("a mask".into());
         }
         if gpu_chain(project, i, opts).is_none() {
-            return Some("an effect the GPU does not run");
+            // the first effect that keeps the clip off the GPU, by name
+            let name = i
+                .effects
+                .iter()
+                .filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e))
+                .find(|e| e.masks.iter().any(|m| m.mode != filmcraft_project::MaskMode::None) || !crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str()))
+                .map_or("?", |e| e.effect.as_str());
+            return Some(format!("the effect {name}, which the GPU does not run unmasked"));
         }
         if gpu_chain(project, i, opts).is_some_and(|c| !c.is_empty()) {
-            return Some("an effect on the clip");
+            return Some("an effect on the clip".into());
         }
         if crate::opacity_blend(i, i.effect_time_at(t)).1 != Blend::Normal {
-            return Some("a blend mode");
+            return Some("a blend mode".into());
         }
     }
-    Some("other")
+    Some("other".into())
 }
 
 /// An export frame of an HDR or wide-gamut sequence that the compositor can draw: the frame is

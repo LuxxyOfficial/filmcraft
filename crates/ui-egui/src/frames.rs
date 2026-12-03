@@ -1328,7 +1328,7 @@ struct PreviewLog {
     jobs: u64,
     gpu: u64,
     from_preview: u64,
-    cpu: std::collections::BTreeMap<&'static str, u64>,
+    cpu: std::collections::BTreeMap<String, u64>,
     wall: Duration,
     source: Duration,
     gop: Option<[f64; 6]>,
@@ -1352,9 +1352,9 @@ fn note_plan(job: &Job, seq: ItemId, caps: filmcraft_render::plan::DeviceCaps, p
     let reason = match plan {
         filmcraft_render::plan::FramePlan::Image(_) if !from_preview => {
             let opts = filmcraft_render::RenderOptions { scale: job.scale, captions: true, display_on_gpu: true, ..Default::default() };
-            filmcraft_render::plan::cpu_frame_reason(&job.project, seq, job.time, opts, caps).unwrap_or("other")
+            filmcraft_render::plan::cpu_frame_reason(&job.project, seq, job.time, opts, caps).unwrap_or_else(|| "other".into())
         }
-        _ => "",
+        _ => String::new(),
     };
     let source = SOURCE_TIME.with(|s| s.get()).0;
     let mut l = PREVIEW_LOG.lock().unwrap_or_else(PoisonError::into_inner);

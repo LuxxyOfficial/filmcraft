@@ -654,6 +654,51 @@ fn hdr_working_space_export_gpu_matches_cpu() {
     assert!(brightest > 20.0, "the ramp never reached HDR highlights ({brightest})");
 }
 
+/// An HDR sequence's monitor frame: the plan in the working space, drawn with the resolve pass's
+/// working → monitor transform, matches the CPU compositing the same plan and converting it
+/// (`OutputTransform::display`, then the sRGB 8-bit encoding), for values from the shadows to far
+/// above the tone mapper's peak and for saturated colours outside the monitor's gamut.
+#[test]
+fn hdr_monitor_display_transform_gpu_matches_cpu() {
+    use filmcraft_color::{ColorInfo, ColorPipeline, ColorSpace, InputTransform, Matrix, OutputTransform, Primaries, Transfer, WorkingSpace};
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    let (w, h) = (256u32, 6u32);
+    let chroma = [(512, 512), (300, 760), (760, 300), (64, 512), (960, 960), (512, 64)];
+    let y: Vec<u16> = (0..h).flat_map(|_| (0..w).map(|x| (64 + x * 876 / 255) as u16)).collect();
+    let cb: Vec<u16> = (0..h).flat_map(|r| std::iter::repeat_n(chroma[r as usize].0, w as usize)).collect();
+    let cr: Vec<u16> = (0..h).flat_map(|r| std::iter::repeat_n(chroma[r as usize].1, w as usize)).collect();
+    let data = PixelData::Yuv16 { planes: [Arc::new(y), Arc::new(cb), Arc::new(cr)], chroma: Chroma::C444, bits: 10, alpha: None };
+    let color = ColorInfo { matrix: Matrix::Bt2020Ncl, transfer: Transfer::Pq, primaries: Primaries::Bt2020, range: Range::Limited };
+    for working in [WorkingSpace::Rec2100Pq, WorkingSpace::Rec2100Hlg] {
+        let pipe = ColorPipeline { working, wide_gamut: false, auto_tone_map: true };
+        let frame = Arc::new(VideoFrame { width: w, height: h, data: data.clone(), color, par: (1, 1), pts: Default::default() });
+        let t = Arc::new(InputTransform::new(ColorSpace::from_info(&color), color.range, &pipe, None));
+        let layer = PlanLayer { input: Some(t), ..PlanLayer::new(frame, Affine::IDENTITY, 1.0, Blend::Normal) };
+        let plan = FramePlan::Layers { width: w as usize, height: h as usize, layers: vec![layer] };
+        let display = OutputTransform::display(&pipe);
+        assert!(!display.is_identity(), "{working:?}");
+        // the reference: the working-space picture through the display transform, sRGB 8-bit
+        let mut cpu = execute_cpu(&plan);
+        cpu.map_rgb(|c, _, _| display.apply(c));
+        let cpu = cpu.over_black_rgba8();
+        let prep = prepare_with(&plan, c.uploads_raw_16bit());
+        c.composite_prepared_display(&plan, Some(&prep), &display);
+        let (_, _, gpu) = c.read_output().expect("readback");
+        let error = cpu.iter().zip(&gpu).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        // and the transform does something: the same plan drawn without it is far off
+        c.composite_prepared(&plan, Some(&prep));
+        let (_, _, raw) = c.read_output().expect("readback");
+        let apart = cpu.iter().zip(&raw).map(|(a, b)| a.abs_diff(*b)).max().unwrap_or(0);
+        eprintln!("{working:?}: max error {error}, without the transform {apart}");
+        assert!(error <= 2, "{working:?}: the GPU differs from the CPU by up to {error} codes");
+        assert!(apart > 20, "{working:?}: the display transform changed nothing ({apart})");
+    }
+}
+
 #[test]
 fn hdr_p010_readback_matches_cpu_conversion() {
     use filmcraft_color::{ColorPipeline, OutputTransform, WorkingSpace};

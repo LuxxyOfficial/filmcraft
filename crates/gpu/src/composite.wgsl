@@ -405,6 +405,53 @@ fn fs_blend(in: VOut) -> @location(0) vec4<f32> {
 
 @group(0) @binding(0) var accum: texture_2d<f32>;
 
+// Working space → monitor (`OutputTransform::display`), for an HDR / wide-gamut sequence: tone
+// map, gamut matrix, desaturation into the monitor's gamut, as `OutputTransform::apply` runs them.
+// a: (tone, matrix, desaturate) flags; t: source peak, target peak (cd/m²), reference white;
+// m0..m2: matrix rows; l: target luma weights.
+struct D {
+    a: vec4<f32>,
+    t: vec4<f32>,
+    m0: vec4<f32>,
+    m1: vec4<f32>,
+    m2: vec4<f32>,
+    l: vec4<f32>,
+}
+@group(0) @binding(1) var<uniform> disp: D;
+
+fn display_transform(c_in: vec3<f32>) -> vec3<f32> {
+    var c = c_in;
+    if disp.a.x > 0.5 {
+        let m = max(max(c.r, c.g), c.b);
+        if m > 0.0 {
+            let white = disp.t.z;
+            var k = 1.0;
+            if m * white >= disp.t.x {
+                k = disp.t.y / white / m;
+            } else {
+                let nits = m * white;
+                if nits > 1e-6 { k = eetf(nits, disp.t.x, disp.t.y) / nits; }
+            }
+            c = c * k;
+        }
+    }
+    if disp.a.y > 0.5 {
+        c = vec3(dot(disp.m0.xyz, c), dot(disp.m1.xyz, c), dot(disp.m2.xyz, c));
+    }
+    if disp.a.z > 0.5 {
+        let mn = min(min(c.r, c.g), c.b);
+        if mn < 0.0 {
+            let y = dot(disp.l.xyz, c);
+            if y <= 0.0 {
+                c = vec3(0.0);
+            } else {
+                c = max(y + (c - y) * (y / (y - mn)), vec3(0.0));
+            }
+        }
+    }
+    return c;
+}
+
 @vertex
 fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
     let x = f32((vi << 1u) & 2u) * 2.0 - 1.0;
@@ -414,7 +461,7 @@ fn vs_full(@builtin(vertex_index) vi: u32) -> @builtin(position) vec4<f32> {
 
 @fragment
 fn fs_full(@builtin(position) pos: vec4<f32>) -> @location(0) vec4<f32> {
-    let c = clamp(textureLoad(accum, vec2<i32>(pos.xy), 0).rgb, vec3(0.0), vec3(1.0));
+    let c = clamp(display_transform(textureLoad(accum, vec2<i32>(pos.xy), 0).rgb), vec3(0.0), vec3(1.0));
     let lo = c * 12.92;
     let hi = 1.055 * pow(c, vec3(1.0 / 2.4)) - 0.055;
     return vec4(select(hi, lo, c <= vec3(0.0031308)), 1.0);

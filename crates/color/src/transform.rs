@@ -309,6 +309,18 @@ pub struct GpuInputParams {
     pub desaturate: Option<[f32; 3]>,
 }
 
+/// [`OutputTransform`] for a shader ([`OutputTransform::gpu_params`]), stage by stage as
+/// [`OutputTransform::apply`] runs them: tone map, gamut matrix, desaturation into the target gamut.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct GpuOutputParams {
+    /// BT.2390 tone mapping (source peak, target peak) in cd/m², on max(R,G,B) as a ratio.
+    pub tone: Option<(f32, f32)>,
+    /// Into the target primaries (row-major), when they differ.
+    pub matrix: Option<[[f32; 3]; 3]>,
+    /// Target luma weights to desaturate into the target gamut with ([`desaturate_into_gamut`]).
+    pub desaturate: Option<[f32; 3]>,
+}
+
 /// Whether gamut `a` lies inside gamut `b` (so no compression is needed going a → b).
 fn gamut_within(a: Gamut, b: Gamut) -> bool {
     a == b || matches!((a, b), (Gamut::Bt709, _) | (Gamut::P3D65, Gamut::Bt2020))
@@ -358,6 +370,15 @@ impl OutputTransform {
     }
     pub fn is_identity(&self) -> bool {
         self.identity_matrix && self.tone.is_none()
+    }
+    /// The transform as plain numbers for a shader, which evaluates the BT.2390 EETF directly
+    /// instead of sampling the table.
+    pub fn gpu_params(&self) -> GpuOutputParams {
+        GpuOutputParams {
+            tone: self.tone.as_ref().map(|t| (t.src_peak_nits as f32, t.dst_peak_nits as f32)),
+            matrix: (!self.identity_matrix).then_some(self.matrix),
+            desaturate: self.compress,
+        }
     }
     /// Working linear → target linear (SDR: 1.0 = white; HDR: working units).
     #[inline]

@@ -317,17 +317,18 @@ fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, opts: RenderOp
 }
 
 /// An export frame of an HDR or wide-gamut sequence that the compositor can draw: the frame is
-/// wanted in the working space (`working_output`, which is what an export asks for and the
-/// monitors do not: they need the working → display transform, which stays on the CPU), and every
+/// wanted in the working space (`working_output`, which is what an export asks for, or
+/// `display_on_gpu`, a monitor whose compositor applies the working → display transform itself;
+/// any other monitor frame needs that transform on the CPU, and has no captions here), and every
 /// enabled video track shows nothing but a plain media clip, with no standard effect, mask,
 /// transition, adjustment layer, nested sequence, graphic, caption or blend mode but Normal. The
 /// clips' input transforms run in the shader ([`crate::colorman::gpu_input`]); a clip whose media
 /// the shader does not convert (log, RGB stills) is still decoded into the working space on the
 /// CPU, as the reference renderer does. Anything else keeps the whole frame on the CPU, as before.
 fn hdr_export_frame(project: &Project, seq: &Sequence, t: Tick, opts: RenderOptions) -> bool {
-    opts.working_output
+    (opts.working_output || opts.display_on_gpu)
         && opts.depth == 0
-        && !opts.captions
+        && (!opts.captions || (opts.display_on_gpu && seq.caption_tracks.is_empty()))
         && seq.video_tracks.iter().filter(|tr| tr.enabled).all(|tr| {
             !tr.transitions.iter().any(|x| x.range().contains(t))
                 && tr.item_at(t).filter(|i| i.enabled).is_none_or(|i| {

@@ -60,7 +60,10 @@ impl FilmcraftApp {
         }
         let t0 = web_time::Instant::now();
         let ran = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let (view, size) = g.compositor.composite_prepared(&plan.plan, Some(&plan.prepared));
+            let (view, size) = match &plan.display {
+                Some(d) => g.compositor.composite_prepared_display(&plan.plan, Some(&plan.prepared), d),
+                None => g.compositor.composite_prepared(&plan.plan, Some(&plan.prepared)),
+            };
             (view.clone(), size)
         }));
         let Ok((view, size)) = ran else {

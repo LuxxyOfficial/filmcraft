@@ -381,6 +381,9 @@ impl filmcraft_render::SourceProvider for JobProvider {
 pub struct GpuPlan {
     pub plan: filmcraft_render::plan::FramePlan,
     pub prepared: filmcraft_gpu::PreparedPlan,
+    /// The working → monitor transform the compositor applies when it draws the plan: set for the
+    /// frame of an HDR / wide-gamut sequence planned in the working space.
+    pub display: Option<Arc<filmcraft_color::OutputTransform>>,
 }
 
 impl GpuPlan {
@@ -1239,7 +1242,8 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
                         if !job.cancel.load(Ordering::Relaxed) && !loading {
                             // Convert texels for upload here, not on the UI thread when the frame is shown.
                             let prepared = filmcraft_gpu::prepare_with(&plan, sh.raw16.load(Ordering::Relaxed));
-                            sh.plans.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, GpuPlan { plan, prepared });
+                            let display = display_for_plan(job, seq, &plan, pv);
+                            sh.plans.lock().unwrap_or_else(PoisonError::into_inner).insert(job.key, GpuPlan { plan, prepared, display });
                         }
                         pv
                     } else {
@@ -1324,7 +1328,7 @@ fn plan_job(
     services: &Arc<dyn Services>,
     previews: &PreviewStore,
 ) -> (filmcraft_render::plan::FramePlan, bool) {
-    let opts = filmcraft_render::RenderOptions { scale: job.scale, captions: true, ..Default::default() };
+    let opts = filmcraft_render::RenderOptions { scale: job.scale, captions: true, display_on_gpu: true, ..Default::default() };
     if let Some(frame) = preview_frame(job, seq, pool, previews)
         && let Some(q) = job.project.sequence(seq)
     {
@@ -1347,6 +1351,17 @@ fn plan_job(
     }
     let provider = provider(job, pool, services);
     (filmcraft_render::plan::plan_frame(&job.project, seq, job.time, opts, caps, &provider), false)
+}
+
+/// The working → monitor transform to draw `plan` with. A plan the CPU made (one image) or one
+/// built from a render preview is display-ready already; any other plan of an HDR / wide-gamut
+/// sequence is in the working space ([`filmcraft_render::RenderOptions::display_on_gpu`]).
+fn display_for_plan(job: &Job, seq: ItemId, plan: &filmcraft_render::plan::FramePlan, from_preview: bool) -> Option<Arc<filmcraft_color::OutputTransform>> {
+    if from_preview || matches!(plan, filmcraft_render::plan::FramePlan::Image(_)) {
+        return None;
+    }
+    let pipe = &job.project.sequence(seq)?.settings.color;
+    (!filmcraft_render::colorman::display_is_identity(pipe)).then(|| filmcraft_render::colorman::display_transform(pipe))
 }
 
 /// Render a job to RGBA8; the flag says whether it came from a render preview.

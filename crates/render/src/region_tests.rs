@@ -413,6 +413,10 @@ fn hdr_sequence_export_frames_are_planned_for_the_gpu() {
     let caps = plan::DeviceCaps::ALL;
     assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, RenderOptions::default(), caps), "monitors keep the CPU renderer");
     assert!(matches!(plan::plan_frame(&p, seq, Tick::ZERO, RenderOptions::default(), caps, &map), plan::FramePlan::Image(_)));
+    // a monitor whose compositor converts to the display itself takes the working-space plan
+    let gpu_monitor = RenderOptions { display_on_gpu: true, captions: true, ..Default::default() };
+    assert!(!plan::is_cpu_frame(&p, seq, Tick::ZERO, gpu_monitor, caps), "the GPU monitor composites an HDR frame");
+    assert!(matches!(plan::plan_frame(&p, seq, Tick::ZERO, gpu_monitor, caps, &map), plan::FramePlan::Layers { .. }));
     assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, RenderOptions { captions: true, ..export }, caps), "captions stay on the CPU");
     let nested = RenderOptions { depth: 1, ..export };
     assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, nested, caps), "nested renders stay on the CPU");

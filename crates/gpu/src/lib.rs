@@ -111,6 +111,34 @@ pub struct GpuCompositor {
     /// 16-bit Y'CbCr planes upload as they are (`R16Unorm`, [`OPTIONAL_FEATURES`]) instead of
     /// being converted to half floats first.
     raw16: bool,
+    /// The working → monitor transform the resolve pass applies to this call's picture
+    /// ([`composite_prepared_display`](Self::composite_prepared_display)); none leaves it as it is.
+    display: Option<filmcraft_color::GpuOutputParams>,
+}
+
+/// The resolve pass's uniforms for the working → monitor transform (`struct D` in composite.wgsl):
+/// all zero when there is none.
+fn display_uniforms(p: Option<&filmcraft_color::GpuOutputParams>) -> [f32; 24] {
+    let mut u = [0.0f32; 24];
+    let Some(p) = p else { return u };
+    let flag = |b: bool| if b { 1.0 } else { 0.0 };
+    u[0] = flag(p.tone.is_some());
+    u[1] = flag(p.matrix.is_some());
+    u[2] = flag(p.desaturate.is_some());
+    if let Some((s, d)) = p.tone {
+        u[4] = s;
+        u[5] = d;
+    }
+    u[6] = filmcraft_color::REFERENCE_WHITE_NITS as f32;
+    if let Some(m) = p.matrix {
+        for (r, row) in m.iter().enumerate() {
+            u[8 + r * 4..11 + r * 4].copy_from_slice(row);
+        }
+    }
+    if let Some(l) = p.desaturate {
+        u[20..23].copy_from_slice(&l);
+    }
+    u
 }
 
 /// Device features the compositor uses when the adapter has them; request them with
@@ -392,7 +420,15 @@ impl GpuCompositor {
         });
         let final_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("final"),
-            entries: &[wgpu::BindGroupLayoutEntry { binding: 0, ..tex_entry(0) }],
+            entries: &[
+                wgpu::BindGroupLayoutEntry { binding: 0, ..tex_entry(0) },
+                wgpu::BindGroupLayoutEntry {
+                    binding: 1,
+                    visibility: wgpu::ShaderStages::FRAGMENT,
+                    ty: wgpu::BindingType::Buffer { ty: wgpu::BufferBindingType::Uniform, has_dynamic_offset: false, min_binding_size: None },
+                    count: None,
+                },
+            ],
         });
         let export_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
             label: Some("export-resolve"),
@@ -554,6 +590,7 @@ impl GpuCompositor {
             cpu_adjustments: 0,
             uploaded_bytes: 0,
             raw16: device.features().contains(wgpu::Features::TEXTURE_FORMAT_16BIT_NORM),
+            display: None,
         }
     }
 
@@ -873,6 +910,22 @@ impl GpuCompositor {
         self.render_plan(plan, prep, true, true)
     }
 
+    /// [`composite_prepared`](Self::composite_prepared) for a plan in the sequence's working space
+    /// (an HDR / wide-gamut sequence's monitor frame): the resolve pass applies `display`, the
+    /// working → monitor transform the CPU renderer applies after compositing
+    /// (`filmcraft_render::colorman::to_display`).
+    pub fn composite_prepared_display(
+        &mut self,
+        plan: &FramePlan,
+        prep: Option<&PreparedPlan>,
+        display: &filmcraft_color::OutputTransform,
+    ) -> (wgpu::TextureView, (u32, u32)) {
+        self.display = Some(display.gpu_params());
+        let out = self.render_plan(plan, prep, true, true);
+        self.display = None;
+        out
+    }
+
     fn render_plan(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>, clear: bool, resolve: bool) -> (wgpu::TextureView, (u32, u32)) {
         let owned;
         let (w, h, layers): (u32, u32, &[PlanLayer]) = match plan {
@@ -1021,10 +1074,25 @@ impl GpuCompositor {
         if let Some(f) = self.fx.as_mut() {
             f.end_frame();
         }
+        let display_buf = {
+            let u = display_uniforms(self.display.as_ref());
+            let bytes: Vec<u8> = u.iter().flat_map(|v| v.to_le_bytes()).collect();
+            let buf = self.device.create_buffer(&wgpu::BufferDescriptor {
+                label: Some("display-u"),
+                size: bytes.len() as u64,
+                usage: wgpu::BufferUsages::UNIFORM | wgpu::BufferUsages::COPY_DST,
+                mapped_at_creation: false,
+            });
+            self.queue.write_buffer(&buf, 0, &bytes);
+            buf
+        };
         let final_bg = self.device.create_bind_group(&wgpu::BindGroupDescriptor {
             label: Some("final"),
             layout: &self.final_bgl,
-            entries: &[wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&accum_view) }],
+            entries: &[
+                wgpu::BindGroupEntry { binding: 0, resource: wgpu::BindingResource::TextureView(&accum_view) },
+                wgpu::BindGroupEntry { binding: 1, resource: display_buf.as_entire_binding() },
+            ],
         });
         let mut enc = self.device.create_command_encoder(&wgpu::CommandEncoderDescriptor { label: Some("filmcraft-composite") });
         // Runs of fixed-function layers draw in one pass. A layer that reads the destination

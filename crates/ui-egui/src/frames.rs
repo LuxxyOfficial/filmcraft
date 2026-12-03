@@ -1238,6 +1238,7 @@ fn run_job(sh: &Shared, job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Ser
                 filmcraft_media::cancel::with_background(is_background(job), || {
                     if let Target::SequencePlan(seq, caps) = job.key.target {
                         let (plan, pv) = plan_job(job, seq, caps, pool, services, previews);
+                        note_plan(job, seq, caps, &plan, pv, started);
                         loading = filmcraft_media::pending::take();
                         if !job.cancel.load(Ordering::Relaxed) && !loading {
                             // Convert texels for upload here, not on the UI thread when the frame is shown.
@@ -1318,6 +1319,87 @@ fn preview_frame(job: &Job, seq: ItemId, pool: &MediaPool, previews: &PreviewSto
 
 fn provider(job: &Job, pool: &Arc<MediaPool>, services: &Arc<dyn Services>) -> JobProvider {
     JobProvider { inner: pool.provider(job.project.clone(), services.clone()) }
+}
+
+/// What the monitors' jobs did since the log last said, so a log shows why a preview is slow.
+#[derive(Default)]
+struct PreviewLog {
+    since: Option<Instant>,
+    jobs: u64,
+    gpu: u64,
+    from_preview: u64,
+    cpu: std::collections::BTreeMap<&'static str, u64>,
+    wall: Duration,
+    source: Duration,
+    gop: Option<[f64; 6]>,
+}
+
+static PREVIEW_LOG: Mutex<PreviewLog> = Mutex::new(PreviewLog {
+    since: None,
+    jobs: 0,
+    gpu: 0,
+    from_preview: 0,
+    cpu: std::collections::BTreeMap::new(),
+    wall: Duration::ZERO,
+    source: Duration::ZERO,
+    gop: None,
+});
+
+/// Count one monitor frame (how it was composited), and every 5 s of activity write a line to the
+/// log: frames per second shown, how many on the GPU and why the others were not, time per frame
+/// split into source decode and the rest, and what the decoders did.
+fn note_plan(job: &Job, seq: ItemId, caps: filmcraft_render::plan::DeviceCaps, plan: &filmcraft_render::plan::FramePlan, from_preview: bool, started: Instant) {
+    let reason = match plan {
+        filmcraft_render::plan::FramePlan::Image(_) if !from_preview => {
+            let opts = filmcraft_render::RenderOptions { scale: job.scale, captions: true, display_on_gpu: true, ..Default::default() };
+            filmcraft_render::plan::cpu_frame_reason(&job.project, seq, job.time, opts, caps).unwrap_or("other")
+        }
+        _ => "",
+    };
+    let source = SOURCE_TIME.with(|s| s.get()).0;
+    let mut l = PREVIEW_LOG.lock().unwrap_or_else(PoisonError::into_inner);
+    let now = Instant::now();
+    let since = *l.since.get_or_insert(now);
+    l.jobs += 1;
+    if from_preview {
+        l.from_preview += 1;
+    } else if reason.is_empty() {
+        l.gpu += 1;
+    } else {
+        *l.cpu.entry(reason).or_default() += 1;
+    }
+    l.source += source;
+    l.wall += started.elapsed();
+    if now.duration_since(since) < Duration::from_secs(5) {
+        return;
+    }
+    let d = filmcraft_engine::perf::decode_json();
+    let get = |k: &str| d[k].as_f64().unwrap_or(0.0);
+    // seeks, samples fed, samples skipped, ms in decoders, cache hits, cache misses
+    let g = [get("seeks"), get("samplesDecoded"), get("samplesSkipped"), get("decodeMs"), get("cacheHits"), get("cacheMisses")];
+    let g0 = l.gop.unwrap_or(g);
+    let n = l.jobs.max(1) as f64;
+    let cpu: u64 = l.cpu.values().sum();
+    let why: Vec<String> = l.cpu.iter().map(|(k, v)| format!("{v} for {k}")).collect();
+    log::info!(
+        "preview: {} frames in {:.1} s at 1/{:.0} scale: {} on the GPU compositor, {} from render previews, {} on the CPU ({}); {:.0} ms a frame, {:.0} ms of that in source decode; decoders: {:.0} samples fed, {:.0} seeks, {:.0} skipped, {:.0} ms in decoders, {:.0} cache hits / {:.0} misses",
+        l.jobs,
+        now.duration_since(since).as_secs_f64(),
+        1.0 / f64::from(job.scale.max(1e-3)),
+        l.gpu,
+        l.from_preview,
+        cpu,
+        why.join(", "),
+        l.wall.as_secs_f64() * 1e3 / n,
+        l.source.as_secs_f64() * 1e3 / n,
+        g[1] - g0[1],
+        g[0] - g0[0],
+        g[2] - g0[2],
+        g[3] - g0[3],
+        g[4] - g0[4],
+        g[5] - g0[5],
+    );
+    *l = PreviewLog { gop: Some(g), ..Default::default() };
 }
 
 fn plan_job(

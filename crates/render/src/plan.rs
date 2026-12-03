@@ -316,6 +316,47 @@ fn whole_frame_on_cpu(project: &Project, seq: &Sequence, t: Tick, opts: RenderOp
     !(seq.settings.color.is_plain() || hdr_export_frame(project, seq, t, opts)) || !layered_at(project, seq, t, opts.scale, caps)
 }
 
+/// Why the frame at `t` is composited on the CPU, for the log: None when the compositor draws it.
+/// `opts` as `plan_frame` was asked.
+pub fn cpu_frame_reason(project: &Project, seq_id: ItemId, t: Tick, opts: RenderOptions, caps: DeviceCaps) -> Option<&'static str> {
+    let seq = project.sequence(seq_id)?;
+    if !whole_frame_on_cpu(project, seq, t, opts, caps) {
+        return None;
+    }
+    if !layered_at(project, seq, t, opts.scale, caps) {
+        return Some("an adjustment layer or transition the GPU cannot run");
+    }
+    if !(opts.working_output || opts.display_on_gpu) {
+        return Some("the monitor converts to the display on the CPU");
+    }
+    if opts.captions && !(opts.display_on_gpu && seq.caption_tracks.is_empty()) {
+        return Some("captions");
+    }
+    for tr in seq.video_tracks.iter().filter(|tr| tr.enabled) {
+        if tr.transitions.iter().any(|x| x.range().contains(t)) {
+            return Some("a transition");
+        }
+        let Some(i) = tr.item_at(t).filter(|i| i.enabled) else { continue };
+        let Some(p) = project.item(i.item) else { continue };
+        if !matches!(p.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }) {
+            return Some("a nested sequence, graphic or adjustment layer");
+        }
+        if i.has_opacity_masks() {
+            return Some("a mask");
+        }
+        if gpu_chain(project, i, opts).is_none() {
+            return Some("an effect the GPU does not run");
+        }
+        if gpu_chain(project, i, opts).is_some_and(|c| !c.is_empty()) {
+            return Some("an effect on the clip");
+        }
+        if crate::opacity_blend(i, i.effect_time_at(t)).1 != Blend::Normal {
+            return Some("a blend mode");
+        }
+    }
+    Some("other")
+}
+
 /// An export frame of an HDR or wide-gamut sequence that the compositor can draw: the frame is
 /// wanted in the working space (`working_output`, which is what an export asks for, or
 /// `display_on_gpu`, a monitor whose compositor applies the working → display transform itself;

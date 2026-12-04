@@ -980,3 +980,57 @@ fn masked_effects_match_cpu() {
         }
     }
 }
+
+/// HDR footage (PQ, BT.2020) through every effect the GPU runs, one layer at a time: the compositor
+/// and the CPU reference agree on the picture for every effect in `HDR_GPU_EFFECTS`, which is what
+/// lets an HDR frame carry it on the GPU. Prints the figures of every case.
+#[test]
+fn gpu_effects_match_cpu_on_hdr_footage() {
+    use filmcraft_color::{ColorInfo, ColorPipeline, ColorSpace, InputTransform, Matrix, Primaries, Range, Transfer, WorkingSpace};
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    if c.fx.is_none() {
+        eprintln!("no effect stage on this device; skipping");
+        return;
+    }
+    let (w, h) = (320usize, 180usize);
+    let hdr_color = ColorInfo { matrix: Matrix::Bt2020Ncl, transfer: Transfer::Pq, primaries: Primaries::Bt2020, range: Range::Limited };
+    let hdr_pipe = ColorPipeline { working: WorkingSpace::Rec2100Pq, wide_gamut: false, auto_tone_map: false };
+    let input = Arc::new(InputTransform::new(ColorSpace::from_info(&hdr_color), hdr_color.range, &hdr_pipe, None));
+    let mut failures = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    for (id, params, _) in cases() {
+        // the first parameter set of each effect (the cases the exact test covers in full)
+        if !seen.insert(id) {
+            continue;
+        }
+        let e = effect(id, &params);
+        let Some(op) = FxOp::eval(&e, &cx(Tick::ZERO, 1.0), w, h).filter(FxOp::gpu_ok) else { continue };
+        let fx = LayerFx { size: (w as u32, h as u32), decimation: 1, turns: 0, ops: vec![op] };
+        let plan = FramePlan::Layers {
+            width: w,
+            height: h,
+            layers: vec![PlanLayer {
+                fx: Some(Arc::new(fx)),
+                input: Some(input.clone()),
+                ..PlanLayer::new(yuv_frame(w as u32, h as u32), Affine::IDENTITY, 1.0, Blend::Normal)
+            }],
+        };
+        let cpu = execute_cpu(&plan).over_black_rgba8();
+        c.composite(&plan);
+        let (_, _, gpu) = c.read_output().expect("readback");
+        let (p99, mean, max) = stats8(&cpu, &gpu, &vec![true; w * h]);
+        eprintln!("HDR {id}: p99 {p99} mean {mean:.3} max {max}");
+        // the effects an HDR frame may carry on the GPU must agree; the others are measured, not required
+        if filmcraft_render::gpufx::HDR_GPU_EFFECTS.contains(&id) && (p99 > 6 || mean >= 1.5) {
+            failures.push(format!("{id}: p99 {p99}, mean {mean:.3}"));
+        }
+        if !filmcraft_render::gpufx::HDR_GPU_EFFECTS.contains(&id) {
+            eprintln!("(HDR {id} is not run on the GPU for HDR frames yet)");
+        }
+    }
+    assert!(failures.is_empty(), "these effects differ on HDR footage: {}", failures.join("; "));
+}

@@ -434,12 +434,16 @@ fn hdr_sequence_export_frames_are_planned_for_the_gpu() {
     let nested = RenderOptions { depth: 1, ..export };
     assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, nested, caps), "nested renders stay on the CPU");
 
-    for (label, spec) in
-        [("an effect", Spec { effect: Some("brightness_contrast"), ..Spec::new(camera(W, H)) }), ("a blend mode", Spec { blend: 5, ..Spec::new(camera(W, H)) })]
-    {
+    for (label, spec) in [
+        ("an effect not yet run on the GPU for HDR", Spec { effect: Some("sharpen"), ..Spec::new(camera(W, H)) }),
+        ("a blend mode", Spec { blend: 5, ..Spec::new(camera(W, H)) }),
+    ] {
         let (p, seq, _) = hdr_scene(&[Spec::new(camera(W, H)), spec], WorkingSpace::Rec2100Pq);
         assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, export, caps), "{label} keeps the frame on the CPU renderer");
     }
+    // an effect the GPU matches the CPU on for HDR footage is drawn by the compositor
+    let (p, seq, _) = hdr_scene(&[Spec::new(camera(W, H)), Spec { effect: Some("brightness_contrast"), ..Spec::new(camera(W, H)) }], WorkingSpace::Rec2100Pq);
+    assert!(!plan::is_cpu_frame(&p, seq, Tick::ZERO, export, caps), "brightness and contrast run on the GPU for HDR");
 }
 
 /// A censoring blur limited to a mask, on HDR footage in an HDR sequence: the frame is planned for
@@ -483,7 +487,7 @@ fn masked_blur_in_an_hdr_sequence_is_planned_for_the_gpu() {
         assert!(inside, "{label}: the blur changed nothing inside the mask");
     }
     // an effect that is not run on the GPU for HDR keeps the frame on the CPU, named in the log
-    let other = Spec { effect: Some("brightness_contrast"), ..Spec::new(camera(W, H)) };
+    let other = Spec { effect: Some("sharpen"), ..Spec::new(camera(W, H)) };
     let (p, seq, _) = build(other);
     let reason = plan::cpu_frame_reason(&p, seq, Tick::ZERO, export, caps);
     assert!(reason.as_ref().is_some_and(|r| r.contains("effect")), "{reason:?}");

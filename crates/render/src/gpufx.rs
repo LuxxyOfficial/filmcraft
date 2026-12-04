@@ -30,9 +30,40 @@ pub struct Resample {
     pub opacity: f32,
 }
 
-/// The effects an HDR / wide-gamut sequence's frame may carry on the compositor's GPU path: their
-/// math is the same for any range of values (linear filters), so the SDR parity tests hold.
-pub const HDR_GPU_EFFECTS: &[&str] = &["gaussian_blur"];
+/// The effects an HDR / wide-gamut sequence's frame may carry on the compositor's GPU path: those
+/// whose GPU result matches the CPU reference on HDR footage (`gpu_effects_match_cpu_on_hdr_footage`
+/// in the gpu crate). Left out until they do: Pro Amp, Three-Way Color, Change To Color, Sharpen,
+/// Unsharp Mask, ASC CDL, Channel Mixer and Color Replace, which differed there by more than blur does.
+pub const HDR_GPU_EFFECTS: &[&str] = &[
+    "brightness_contrast",
+    "tint",
+    "black_white",
+    "color_balance",
+    "leave_color",
+    "color_pass",
+    "gamma_correction",
+    "levels",
+    "extract",
+    "invert",
+    "posterize",
+    "gaussian_blur",
+    "gaussian_blur_legacy",
+    "camera_blur",
+    "directional_blur",
+    "directional_blur_legacy",
+    "bokeh_blur",
+    "crop",
+    "edge_feather",
+    "transform",
+    "horizontal_flip",
+    "vertical_flip",
+    "mirror",
+    "offset",
+    "alpha_adjust",
+    "vignette",
+    "video_limiter",
+    "lumetri",
+];
 
 /// One evaluated effect.
 #[derive(Clone, Debug, PartialEq)]

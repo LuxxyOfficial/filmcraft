@@ -57,6 +57,7 @@ const OP_BOKEH_BOOST: u32 = 33;
 const OP_BOKEH: u32 = 34;
 const OP_BOKEH_UP: u32 = 35;
 const OP_THREE_WAY: u32 = 36;
+const OP_MASK_MIX: u32 = 37;
 
 type Target = (wgpu::Texture, wgpu::TextureView);
 
@@ -105,6 +106,8 @@ struct Step {
     /// Bokeh Blur's gather: its kernel (`filmcraft_render::vfx::bokeh_kernel`), read as the aux
     /// texture.
     kernel: Vec<(i32, i32, f32)>,
+    /// A masked effect's mix: the mask coverage, one value per pixel (`mask::effect_coverage`).
+    coverage: Option<std::sync::Arc<Vec<f32>>>,
 }
 
 fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
@@ -112,7 +115,7 @@ fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
     for (d, s) in q.iter_mut().zip(p) {
         *d = *s;
     }
-    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, kernel: Vec::new() }
+    Step { run: false, code, i1, p: q, combine: false, unsharp_blur: false, kernel: Vec::new(), coverage: None }
 }
 
 /// Texels a row of a kernel texture holds.
@@ -147,6 +150,24 @@ fn kernel_texture(device: &wgpu::Device, queue: &wgpu::Queue, kernel: &[(i32, i3
     t.create_view(&Default::default())
 }
 
+/// A masked effect's coverage as a single-channel float texture, row by row from the top.
+fn coverage_texture(device: &wgpu::Device, queue: &wgpu::Queue, cov: &[f32], (w, h): (u32, u32)) -> wgpu::TextureView {
+    let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    let t = device.create_texture(&wgpu::TextureDescriptor {
+        label: Some("filmcraft-fx-coverage"),
+        size,
+        mip_level_count: 1,
+        sample_count: 1,
+        dimension: wgpu::TextureDimension::D2,
+        format: wgpu::TextureFormat::R32Float,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        view_formats: &[],
+    });
+    let bytes: Vec<u8> = cov.iter().flat_map(|v| v.to_le_bytes()).collect();
+    queue.write_texture(t.as_image_copy(), &bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, size);
+    t.create_view(&Default::default())
+}
+
 /// Box passes along x (vertical = false) or y for the radii (radius 0 is a no-op on the CPU).
 fn boxes(radii: &[u32], vertical: bool, repeat: bool, out: &mut Vec<Step>) {
     for &r in radii.iter().filter(|r| **r > 0) {
@@ -161,6 +182,21 @@ fn boxes(radii: &[u32], vertical: bool, repeat: bool, out: &mut Vec<Step>) {
 fn steps(op: &FxOp, w: u32, h: u32) -> Vec<Step> {
     let mut out = Vec::new();
     match op {
+        // The effect runs on a copy (its passes keep the original, as Unsharp's blur does), then
+        // the mix reads the original, the result and the coverage.
+        FxOp::Masked(inner, cov) => {
+            let mut passes = steps(inner, w, h);
+            if !passes.is_empty() {
+                for s in &mut passes {
+                    s.unsharp_blur = true;
+                }
+                let mut mix = step(OP_MASK_MIX, [0; 4], &[]);
+                mix.combine = true;
+                mix.coverage = Some(cov.clone());
+                passes.push(mix);
+                out = passes;
+            }
+        }
         FxOp::BrightnessContrast { br, co } => out.push(step(OP_BRIGHTNESS_CONTRAST, [0; 4], &[*br, *co])),
         FxOp::ProcAmp { br, co, hue, sat } => out.push(step(OP_PROC_AMP, [0; 4], &[*br, *co, *hue, *sat])),
         FxOp::Tint { black, white, amount } => {
@@ -373,6 +409,7 @@ impl FxStage {
                     count: None,
                 },
                 tex(3),
+                tex(4),
             ],
         });
         let pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor { label: Some("fx"), bind_group_layouts: &[Some(&bgl)], immediate_size: 0 });
@@ -501,6 +538,10 @@ impl FxStage {
                 (_, _, Some(k)) => k,
                 _ => dummy,
             };
+            let cov = s.coverage.as_ref().filter(|c| c.len() == w as usize * h as usize).map(|c| coverage_texture(device, queue, c, (w, h)));
+            if s.coverage.is_some() && cov.is_none() {
+                return None;
+            }
             let mut bytes = Vec::with_capacity(128);
             for v in [s.code, w, h, 0].iter().chain(&s.i1) {
                 bytes.extend_from_slice(&v.to_le_bytes());
@@ -523,6 +564,7 @@ impl FxStage {
                     wgpu::BindGroupEntry { binding: 1, resource: wgpu::BindingResource::TextureView(views.get(cur)?) },
                     wgpu::BindGroupEntry { binding: 2, resource: wgpu::BindingResource::TextureView(views.get(dst)?) },
                     wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(aux) },
+                    wgpu::BindGroupEntry { binding: 4, resource: wgpu::BindingResource::TextureView(cov.as_ref().unwrap_or(dummy)) },
                 ],
             });
             let groups = if s.run {

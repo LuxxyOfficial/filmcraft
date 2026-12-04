@@ -97,11 +97,13 @@ struct Spec {
     blend: u32,
     motion_scale: Option<f64>,
     effect: Option<&'static str>,
+    /// A mask on the effect: an ellipse (centre, radii in output pixels) with this feather.
+    mask: Option<([f64; 4], f64)>,
 }
 
 impl Spec {
     fn new(frame: Arc<VideoFrame>) -> Self {
-        Self { frame, opacity: 100.0, blend: 0, motion_scale: None, effect: None }
+        Self { frame, opacity: 100.0, blend: 0, motion_scale: None, effect: None, mask: None }
     }
 }
 
@@ -143,7 +145,18 @@ fn scene(specs: &[Spec]) -> (Project, ItemId, SourceMap) {
             clip.effect_mut("motion").expect("motion").params.get_mut("scale").expect("scale").value = ParamValue::Float(s);
         }
         if let Some(id) = spec.effect {
-            clip.effects.push(find_effect(id).expect("effect").instance());
+            let mut e = find_effect(id).expect("effect").instance();
+            if let Some(([cx, cy, rx, ry], feather)) = spec.mask {
+                let mut m = filmcraft_project::Mask::new(
+                    "m",
+                    filmcraft_project::MaskPath::ellipse(filmcraft_geom::Vec2::new(cx, cy), filmcraft_geom::Vec2::new(rx, ry)),
+                );
+                m.feather.value = ParamValue::Float(feather);
+                e.masks.push(m);
+                // a blur that visibly changes the picture
+                e.params.get_mut("blurriness").expect("blurriness").value = ParamValue::Float(12.0);
+            }
+            clip.effects.push(e);
         }
         if let Some(t) = p.sequence_mut(seq).and_then(|s| s.video_tracks.get_mut(track)) {
             t.items.push(clip);
@@ -427,4 +440,51 @@ fn hdr_sequence_export_frames_are_planned_for_the_gpu() {
         let (p, seq, _) = hdr_scene(&[Spec::new(camera(W, H)), spec], WorkingSpace::Rec2100Pq);
         assert!(plan::is_cpu_frame(&p, seq, Tick::ZERO, export, caps), "{label} keeps the frame on the CPU renderer");
     }
+}
+
+/// A censoring blur limited to a mask, on HDR footage in an HDR sequence: the frame is planned for
+/// the GPU (as an export frame, and as a monitor frame whose compositor converts to the display),
+/// the plan renders what the reference renderer does, and the blur is really limited to the mask.
+#[test]
+fn masked_blur_in_an_hdr_sequence_is_planned_for_the_gpu() {
+    use filmcraft_color::{ColorInfo, ColorPipeline, Matrix, Primaries, Range, Transfer, WorkingSpace};
+    let color = ColorInfo { matrix: Matrix::Bt2020Ncl, transfer: Transfer::Pq, primaries: Primaries::Bt2020, range: Range::Limited };
+    let frame = Arc::new(VideoFrame { color, ..(*camera(W, H)).clone() });
+    let blurred = Spec { effect: Some("gaussian_blur"), mask: Some(([48.0, 27.0, 20.0, 12.0], 4.0)), ..Spec::new(frame.clone()) };
+    let build = |spec: Spec| {
+        let (mut p, seq, map) = scene(&[spec]);
+        p.sequence_mut(seq).expect("sequence").settings.color = ColorPipeline { working: WorkingSpace::Rec2100Pq, ..ColorPipeline::REC709 };
+        (p, seq, map)
+    };
+    let (p, seq, map) = build(blurred);
+    let (plain_p, plain_seq, plain_map) = build(Spec::new(frame));
+    let caps = plan::DeviceCaps::ALL;
+    let export = RenderOptions { working_output: true, ..Default::default() };
+    let monitor = RenderOptions { display_on_gpu: true, captions: true, ..Default::default() };
+    for (label, opts) in [("export", export), ("monitor", monitor)] {
+        assert!(!plan::is_cpu_frame(&p, seq, Tick::ZERO, opts, caps), "{label}: the masked blur keeps the frame on the CPU");
+        assert_eq!(plan::cpu_frame_reason(&p, seq, Tick::ZERO, opts, caps), None, "{label}");
+        let plan = plan::plan_frame(&p, seq, Tick::ZERO, opts, caps, &map);
+        let plan::FramePlan::Layers { layers, .. } = &plan else { panic!("{label}: not a layer plan") };
+        let fx = layers[0].fx.as_ref().unwrap_or_else(|| panic!("{label}: no effect stage"));
+        assert!(matches!(fx.ops.as_slice(), [gpufx::FxOp::Masked(..)]), "{label}: {:?}", fx.ops);
+        // what the compositor would draw is what the reference renderer draws
+        let want = RenderOptions { working_output: true, display_on_gpu: false, captions: false, ..opts };
+        let reference = render_sequence(&p, seq, Tick::ZERO, want, &map);
+        let got = plan::execute_cpu(&plan);
+        assert_eq!(got.px.len(), reference.px.len(), "{label}");
+        let worst = got.px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs() / b.abs().max(1.0)).fold(0f32, f32::max);
+        assert!(worst < 1e-4, "{label}: the plan differs from the reference by {worst} (relative)");
+        // the blur is limited to the mask: untouched in a corner, changed at the centre
+        let plain = render_sequence(&plain_p, plain_seq, Tick::ZERO, want, &plain_map);
+        let at = |img: &Image, x: usize, y: usize| img.px[(y * W + x) * 4];
+        assert_eq!(at(&reference, 2, 2), at(&plain, 2, 2), "{label}: the blur leaked out of the mask");
+        let inside = (24..72).any(|x| (at(&reference, x, 27) - at(&plain, x, 27)).abs() > 1e-4);
+        assert!(inside, "{label}: the blur changed nothing inside the mask");
+    }
+    // an effect that is not run on the GPU for HDR keeps the frame on the CPU, named in the log
+    let other = Spec { effect: Some("brightness_contrast"), ..Spec::new(camera(W, H)) };
+    let (p, seq, _) = build(other);
+    let reason = plan::cpu_frame_reason(&p, seq, Tick::ZERO, export, caps);
+    assert!(reason.as_ref().is_some_and(|r| r.contains("effect")), "{reason:?}");
 }

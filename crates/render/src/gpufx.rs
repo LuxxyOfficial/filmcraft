@@ -13,6 +13,7 @@ use filmcraft_color::{hsl_to_rgb, linear_to_srgb, luma709, rgb_to_hsl};
 use filmcraft_geom::Affine;
 use filmcraft_project::EffectInstance;
 use rayon::prelude::*;
+use std::sync::Arc;
 
 use crate::effects::{FxCtx, b, choice, color, dec, enc, f, gaussian_boxes, grade_space, lift_scale, on, point, text};
 use crate::image::Image;
@@ -29,9 +30,17 @@ pub struct Resample {
     pub opacity: f32,
 }
 
+/// The effects an HDR / wide-gamut sequence's frame may carry on the compositor's GPU path: their
+/// math is the same for any range of values (linear filters), so the SDR parity tests hold.
+pub const HDR_GPU_EFFECTS: &[&str] = &["gaussian_blur"];
+
 /// One evaluated effect.
 #[derive(Clone, Debug, PartialEq)]
 pub enum FxOp {
+    /// An effect limited to its masks (`mask::apply_effect`): `lerp(original, op(original), coverage)`
+    /// per pixel and channel. The coverage is the masks' (`mask::effect_coverage`), one value per
+    /// pixel of the working image.
+    Masked(Box<FxOp>, Arc<Vec<f32>>),
     BrightnessContrast {
         br: f32,
         co: f32,
@@ -674,6 +683,8 @@ impl FxOp {
     pub fn gpu_ok(&self) -> bool {
         let fin = |v: &[f32]| v.iter().all(|x| x.is_finite());
         match self {
+            // a nested mask, or Unsharp (which keeps its own original), the stage does not run
+            FxOp::Masked(op, cov) => !cov.is_empty() && !matches!(**op, FxOp::Masked(..) | FxOp::Unsharp { .. }) && op.gpu_ok(),
             FxOp::BrightnessContrast { br, co } => fin(&[*br, *co]),
             FxOp::ProcAmp { br, co, hue, sat } => fin(&[*br, *co, *hue, *sat]),
             FxOp::Tint { black, white, amount } => fin(black) && fin(white) && amount.is_finite(),
@@ -723,6 +734,15 @@ impl FxOp {
             return;
         }
         match self {
+            FxOp::Masked(op, cov) => {
+                if cov.len() == img.w * img.h {
+                    let original = img.clone();
+                    op.apply(img);
+                    crate::mask::mix(img, &original, cov);
+                } else {
+                    op.apply(img);
+                }
+            }
             FxOp::BrightnessContrast { br, co } => {
                 let (br, co) = (*br, *co);
                 img.map_rgb(|c, _, _| {

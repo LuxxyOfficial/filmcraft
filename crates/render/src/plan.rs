@@ -249,7 +249,7 @@ fn simple_transition(id: &str) -> bool {
 }
 
 /// The standard effects of a media clip if the GPU can draw it (any blend mode, no opacity masks,
-/// every enabled standard effect unmasked and with a GPU implementation; empty without effects or
+/// every enabled standard effect with a GPU implementation, masked or not; empty without effects or
 /// with effects off). None: the clip is rendered on the CPU.
 fn gpu_chain<'a>(project: &Project, item: &'a TrackItem, opts: RenderOptions) -> Option<Vec<&'a filmcraft_project::EffectInstance>> {
     let is_media = project.item(item.item).is_some_and(|p| matches!(p.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }));
@@ -264,8 +264,8 @@ fn gpu_chain<'a>(project: &Project, item: &'a TrackItem, opts: RenderOptions) ->
         if !e.enabled {
             continue;
         }
-        let masked = e.masks.iter().any(|m| m.mode != filmcraft_project::MaskMode::None);
-        if masked || !crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str()) {
+        // a masked effect runs on the GPU too: its coverage is worked out here (`FxOp::Masked`)
+        if !crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str()) {
             return None;
         }
         chain.push(e);
@@ -354,8 +354,8 @@ pub fn cpu_frame_reason(project: &Project, seq_id: ItemId, t: Tick, opts: Render
                 .map_or("?", |e| e.effect.as_str());
             return Some(format!("the effect {name}, which the GPU does not run unmasked"));
         }
-        if gpu_chain(project, i, opts).is_some_and(|c| !c.is_empty()) {
-            return Some("an effect on the clip".into());
+        if gpu_chain(project, i, opts).is_some_and(|c| c.iter().any(|e| !crate::gpufx::HDR_GPU_EFFECTS.contains(&e.effect.as_str()))) {
+            return Some("an effect that is not yet run on the GPU for HDR".into());
         }
         if crate::opacity_blend(i, i.effect_time_at(t)).1 != Blend::Normal {
             return Some("a blend mode".into());
@@ -368,7 +368,8 @@ pub fn cpu_frame_reason(project: &Project, seq_id: ItemId, t: Tick, opts: Render
 /// wanted in the working space (`working_output`, which is what an export asks for, or
 /// `display_on_gpu`, a monitor whose compositor applies the working → display transform itself;
 /// any other monitor frame needs that transform on the CPU, and has no captions here), and every
-/// enabled video track shows nothing but a plain media clip, with no standard effect, mask,
+/// enabled video track shows nothing but a plain media clip, with no standard effect but the
+/// [`crate::gpufx::HDR_GPU_EFFECTS`] (masked or not), no opacity mask,
 /// transition, adjustment layer, nested sequence, graphic, caption or blend mode but Normal. The
 /// clips' input transforms run in the shader ([`crate::colorman::gpu_input`]); a clip whose media
 /// the shader does not convert (log, RGB stills) is still decoded into the working space on the
@@ -381,7 +382,7 @@ fn hdr_export_frame(project: &Project, seq: &Sequence, t: Tick, opts: RenderOpti
             !tr.transitions.iter().any(|x| x.range().contains(t))
                 && tr.item_at(t).filter(|i| i.enabled).is_none_or(|i| {
                     project.item(i.item).is_some_and(|p| matches!(p.kind, ItemKind::Media(_) | ItemKind::Subclip { .. }))
-                        && gpu_chain(project, i, opts).is_some_and(|chain| chain.is_empty())
+                        && gpu_chain(project, i, opts).is_some_and(|chain| chain.iter().all(|e| crate::gpufx::HDR_GPU_EFFECTS.contains(&e.effect.as_str())))
                         && crate::opacity_blend(i, i.effect_time_at(t)).1 == Blend::Normal
                 })
         })
@@ -688,7 +689,18 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
                 frame_rate: seq.settings.frame_rate.as_f64(),
                 working: seq.settings.color.working,
             };
-            let ops: Option<Vec<FxOp>> = chain.iter().map(|e| FxOp::eval(e, &cx, lw, lh).filter(FxOp::gpu_ok)).collect();
+            let ops: Option<Vec<FxOp>> = chain
+                .iter()
+                .map(|e| {
+                    let op = FxOp::eval(e, &cx, lw, lh).filter(FxOp::gpu_ok)?;
+                    // limited to its masks, as `mask::apply_effect` does on the CPU
+                    let op = match crate::mask::effect_coverage(&e.masks, cx.t, cx.mask_scale, lw, lh) {
+                        Some(cov) => FxOp::Masked(Box::new(op), Arc::new(cov)),
+                        None => op,
+                    };
+                    Some(op).filter(FxOp::gpu_ok)
+                })
+                .collect();
             if let Some(ops) = ops {
                 let m = Affine::scale(opts.scale as f64, opts.scale as f64)
                     .then_apply(&motion)

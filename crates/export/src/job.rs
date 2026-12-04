@@ -261,6 +261,8 @@ pub struct Exporter {
     t0: web_time::Instant,
     /// When the progress line was last logged.
     logged: web_time::Instant,
+    /// Since the last progress line: frames done then, and the slowest batch (time, first frame).
+    window: (i64, std::time::Duration, i64),
     /// Process-wide counters when the export began, so its log line reports this export only.
     start: RunStart,
 }
@@ -426,6 +428,7 @@ impl Exporter {
             at: None,
             t0: web_time::Instant::now(),
             logged: web_time::Instant::now(),
+            window: (f0, std::time::Duration::ZERO, f0),
             start: RunStart::now(),
             settings,
         })
@@ -670,17 +673,36 @@ impl Exporter {
 
     /// Encode (and mux) the batch starting at `self.next`, rendering the one after it meanwhile.
     fn step_batch(&mut self, sources: &dyn SourceProvider, progress: &Progress) -> Result<Step> {
-        // a line a minute, so an export that is stopped early still says how it was going
+        let (first, started) = (self.next, web_time::Instant::now());
+        let r = self.step_batch_inner(sources, progress);
+        let took = started.elapsed();
+        if took > self.window.1 {
+            self.window.1 = took;
+            self.window.2 = first;
+        }
+        // a line a minute, so an export that is stopped early still says how it was going: the speed
+        // of the last minute, its slowest batch and where on the timeline that was, the CPU frames
+        // and why, and where the time went
         if self.logged.elapsed().as_secs() >= 60 {
+            let minute = self.logged.elapsed().as_secs_f64();
             self.logged = web_time::Instant::now();
             let (done, secs) = (self.next - self.f0, self.t0.elapsed().as_secs_f64());
+            let recent = (self.next - self.window.0) as f64 / minute.max(1e-6);
+            let at = self.pipe.rate.tick_of(self.window.2).seconds();
             log::info!(
-                "export progress: {done} of {} frames in {secs:.0}s ({:.1} fps); {}",
+                "export progress: {done} of {} frames in {secs:.0}s ({:.1} fps overall, {recent:.1} fps in the last minute; slowest batch {:.1}s at {at:.0}s on the timeline); CPU frames so far: {}; {}",
                 self.f1 - self.f0,
                 done as f64 / secs.max(1e-6),
+                self.window.1.as_secs_f64(),
+                crate::stats::cpu_frame_reasons(),
                 self.start.summary()
             );
+            self.window = (self.next, std::time::Duration::ZERO, self.next);
         }
+        r
+    }
+
+    fn step_batch_inner(&mut self, sources: &dyn SourceProvider, progress: &Progress) -> Result<Step> {
         let prepare = self.venc.prepare_ahead();
         let f0 = self.f0;
         let (f, frames) = match self.ahead.take() {

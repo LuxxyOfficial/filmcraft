@@ -380,6 +380,13 @@ impl Pipeline {
         // inside the pool, as many frames at a time as there are renderers instead of one per
         // export thread.
         let pool = self.renderer.as_ref().filter(|pool| !filmcraft_render::plan::is_cpu_frame(&self.project, self.seq, t, self.opts, pool.caps));
+        if pool.is_none()
+            && let Some(r) = self.renderer.as_ref()
+        {
+            // the log says which frames went to the CPU and why, so an export that is slow can be explained
+            let why = filmcraft_render::plan::cpu_frame_reason(&self.project, self.seq, t, self.opts, r.caps).unwrap_or_else(|| "other".into());
+            crate::stats::note_cpu_frame(why);
+        }
         if let Some(req) = self.p010.get().copied() {
             return (self.frame_p010(req, t, pool, sources), Vec::new());
         }

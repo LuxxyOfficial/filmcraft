@@ -140,6 +140,19 @@ pub fn note_gpu_frame() {
     GPU_FRAMES.fetch_add(1, Ordering::Relaxed);
 }
 
+static CPU_REASONS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A frame the planner gave to the CPU renderer, and why (`filmcraft_render::plan::cpu_frame_reason`).
+pub(crate) fn note_cpu_frame(reason: String) {
+    *CPU_REASONS.lock().unwrap_or_else(|e| e.into_inner()).entry(reason).or_default() += 1;
+}
+
+/// The CPU frames of this process so far, by reason, as "n reason, n reason" ("none" without any).
+pub fn cpu_frame_reasons() -> String {
+    let m = CPU_REASONS.lock().unwrap_or_else(|e| e.into_inner());
+    if m.is_empty() { "none".into() } else { m.iter().map(|(k, v)| format!("{v} {k}")).collect::<Vec<_>>().join(", ") }
+}
+
 /// The GPU renderer declined a frame (the CPU reference renderer took it).
 pub fn note_gpu_fallback() {
     GPU_FALLBACKS.fetch_add(1, Ordering::Relaxed);

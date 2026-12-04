@@ -259,6 +259,8 @@ pub struct Exporter {
     vt: usize,
     at: Option<usize>,
     t0: web_time::Instant,
+    /// When the progress line was last logged.
+    logged: web_time::Instant,
     /// Process-wide counters when the export began, so its log line reports this export only.
     start: RunStart,
 }
@@ -423,6 +425,7 @@ impl Exporter {
             vt: 0,
             at: None,
             t0: web_time::Instant::now(),
+            logged: web_time::Instant::now(),
             start: RunStart::now(),
             settings,
         })
@@ -667,6 +670,17 @@ impl Exporter {
 
     /// Encode (and mux) the batch starting at `self.next`, rendering the one after it meanwhile.
     fn step_batch(&mut self, sources: &dyn SourceProvider, progress: &Progress) -> Result<Step> {
+        // a line a minute, so an export that is stopped early still says how it was going
+        if self.logged.elapsed().as_secs() >= 60 {
+            self.logged = web_time::Instant::now();
+            let (done, secs) = (self.next - self.f0, self.t0.elapsed().as_secs_f64());
+            log::info!(
+                "export progress: {done} of {} frames in {secs:.0}s ({:.1} fps); {}",
+                self.f1 - self.f0,
+                done as f64 / secs.max(1e-6),
+                self.start.summary()
+            );
+        }
         let prepare = self.venc.prepare_ahead();
         let f0 = self.f0;
         let (f, frames) = match self.ahead.take() {

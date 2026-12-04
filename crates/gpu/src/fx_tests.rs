@@ -953,25 +953,30 @@ fn masked_effects_match_cpu() {
     blur.masks.push(m);
     let op = FxOp::eval(&blur, &cx(Tick::ZERO, 1.0), w, h).expect("blur");
     let cov = filmcraft_render::mask::effect_coverage(&blur.masks, Tick::ZERO, 1.0, w, h).expect("coverage");
-    let masked = FxOp::Masked(Box::new(op), Arc::new(cov.clone()));
-    assert!(masked.gpu_ok());
-    let hdr_color = ColorInfo { matrix: Matrix::Bt2020Ncl, transfer: Transfer::Pq, primaries: Primaries::Bt2020, range: Range::Limited };
-    let hdr_pipe = ColorPipeline { working: WorkingSpace::Rec2100Pq, wide_gamut: false, auto_tone_map: false };
-    let hdr_in = Arc::new(InputTransform::new(ColorSpace::from_info(&hdr_color), hdr_color.range, &hdr_pipe, None));
-    for (name, input) in [("sdr", None), ("hdr", Some(hdr_in))] {
-        let frame = yuv_frame(w as u32, h as u32);
-        let fx = LayerFx { size: (w as u32, h as u32), decimation: 1, turns: 0, ops: vec![masked.clone()] };
-        let plan = FramePlan::Layers {
-            width: w,
-            height: h,
-            layers: vec![PlanLayer { fx: Some(Arc::new(fx)), input, ..PlanLayer::new(frame, Affine::IDENTITY, 1.0, Blend::Normal) }],
-        };
-        let cpu = execute_cpu(&plan).over_black_rgba8();
-        c.composite(&plan);
-        let (_, _, gpu) = c.read_output().expect("readback");
-        let all = vec![true; w * h];
-        let (p99, mean, max) = stats8(&cpu, &gpu, &all);
-        eprintln!("{name}: masked blur p99 {p99} mean {mean:.3} max {max}");
-        assert!(p99 <= 6 && mean < 1.5, "{name}: p99 {p99}, mean {mean}");
+    // the polygons (the GPU rasterizes them) and the same coverage as pixels (uploaded) agree with the CPU
+    let polygons = filmcraft_render::mask::MaskCover::new(&blur.masks, Tick::ZERO, 1.0, w, h).expect("masks");
+    let pixels = filmcraft_render::mask::MaskCover::from_raster(cov, (w, h));
+    for (kind, cover) in [("polygons", polygons), ("pixels", pixels)] {
+        let masked = FxOp::Masked(Box::new(op.clone()), Arc::new(cover));
+        assert!(masked.gpu_ok());
+        let hdr_color = ColorInfo { matrix: Matrix::Bt2020Ncl, transfer: Transfer::Pq, primaries: Primaries::Bt2020, range: Range::Limited };
+        let hdr_pipe = ColorPipeline { working: WorkingSpace::Rec2100Pq, wide_gamut: false, auto_tone_map: false };
+        let hdr_in = Arc::new(InputTransform::new(ColorSpace::from_info(&hdr_color), hdr_color.range, &hdr_pipe, None));
+        for (name, input) in [("sdr", None), ("hdr", Some(hdr_in))] {
+            let frame = yuv_frame(w as u32, h as u32);
+            let fx = LayerFx { size: (w as u32, h as u32), decimation: 1, turns: 0, ops: vec![masked.clone()] };
+            let plan = FramePlan::Layers {
+                width: w,
+                height: h,
+                layers: vec![PlanLayer { fx: Some(Arc::new(fx)), input, ..PlanLayer::new(frame, Affine::IDENTITY, 1.0, Blend::Normal) }],
+            };
+            let cpu = execute_cpu(&plan).over_black_rgba8();
+            c.composite(&plan);
+            let (_, _, gpu) = c.read_output().expect("readback");
+            let all = vec![true; w * h];
+            let (p99, mean, max) = stats8(&cpu, &gpu, &all);
+            eprintln!("{kind} {name}: masked blur p99 {p99} mean {mean:.3} max {max}");
+            assert!(p99 <= 6 && mean < 1.5, "{name}: p99 {p99}, mean {mean}");
+        }
     }
 }

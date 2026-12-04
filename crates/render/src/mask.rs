@@ -167,6 +167,63 @@ pub fn effect_coverage(masks: &[Mask], t: Tick, px_scale: f32, w: usize, h: usiz
     coverage(&prepare(masks, t, px_scale), w, h)
 }
 
+/// The coverage of an effect's masks over a `w`×`h` working image, kept as the flattened masks so a
+/// GPU can rasterize it itself (a 4K frame costs the CPU about half a second); the CPU path
+/// rasterizes it on first use ([`raster`](Self::raster)).
+pub struct MaskCover {
+    pub masks: Vec<FlatMask>,
+    pub size: (usize, usize),
+    raster: std::sync::OnceLock<Vec<f32>>,
+}
+
+impl MaskCover {
+    /// The masks of `masks` that are active at `t` (`px_scale` working px per clip px); None when
+    /// none is, as [`effect_coverage`] is.
+    pub fn new(masks: &[Mask], t: Tick, px_scale: f32, w: usize, h: usize) -> Option<Self> {
+        let flat = prepare(masks, t, px_scale);
+        (!flat.is_empty()).then(|| MaskCover { masks: flat, size: (w, h), raster: std::sync::OnceLock::new() })
+    }
+
+    /// A coverage already rasterized, one value per pixel (no polygons).
+    pub fn from_raster(cov: Vec<f32>, size: (usize, usize)) -> Self {
+        let raster = std::sync::OnceLock::new();
+        let _ = raster.set(cov);
+        MaskCover { masks: Vec::new(), size, raster }
+    }
+
+    /// No coverage at all (the effect would not apply).
+    pub fn is_empty(&self) -> bool {
+        self.masks.is_empty() && self.raster.get().is_none_or(Vec::is_empty)
+    }
+
+    /// The coverage per pixel, row by row from the top; rasterized on the CPU the first time.
+    pub fn raster(&self) -> &[f32] {
+        self.raster.get_or_init(|| coverage(&self.masks, self.size.0, self.size.1).unwrap_or_default())
+    }
+}
+
+impl Clone for MaskCover {
+    fn clone(&self) -> Self {
+        let raster = std::sync::OnceLock::new();
+        if let Some(r) = self.raster.get() {
+            let _ = raster.set(r.clone());
+        }
+        MaskCover { masks: self.masks.clone(), size: self.size, raster }
+    }
+}
+
+impl std::fmt::Debug for MaskCover {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(f, "MaskCover({} masks, {}x{})", self.masks.len(), self.size.0, self.size.1)
+    }
+}
+
+impl PartialEq for MaskCover {
+    fn eq(&self, o: &Self) -> bool {
+        self.size == o.size && self.masks == o.masks && (!self.masks.is_empty() || self.raster.get() == o.raster.get())
+    }
+}
+
 /// `img = lerp(original, img, cov)` on premultiplied pixels.
 pub fn mix(img: &mut Image, original: &Image, cov: &[f32]) {
     img.px.par_chunks_mut(4).zip(original.px.par_chunks(4)).zip(cov.par_iter()).for_each(|((p, o), &c)| {

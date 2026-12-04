@@ -694,7 +694,7 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
                 .map(|e| {
                     let op = FxOp::eval(e, &cx, lw, lh).filter(FxOp::gpu_ok)?;
                     // limited to its masks, as `mask::apply_effect` does on the CPU
-                    let op = match crate::mask::effect_coverage(&e.masks, cx.t, cx.mask_scale, lw, lh) {
+                    let op = match crate::mask::MaskCover::new(&e.masks, cx.t, cx.mask_scale, lw, lh) {
                         Some(cov) => FxOp::Masked(Box::new(op), Arc::new(cov)),
                         None => op,
                     };

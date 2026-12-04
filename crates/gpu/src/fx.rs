@@ -65,6 +65,9 @@ pub(crate) struct FxStage {
     px: wgpu::ComputePipeline,
     run: wgpu::ComputePipeline,
     bgl: wgpu::BindGroupLayout,
+    /// Rasterizes a masked effect's polygons into its coverage texture (`mask_cov.wgsl`).
+    cov: wgpu::ComputePipeline,
+    cov_bgl: wgpu::BindGroupLayout,
     /// Draws a layer's source into a working texture (`composite.wgsl` `fs`, no blending).
     source: wgpu::RenderPipeline,
     pool: HashMap<(u32, u32), Vec<Target>>,
@@ -77,6 +80,8 @@ pub(crate) struct FxStage {
 
 /// One compute pass of a job.
 struct Dispatch {
+    /// A mask coverage raster (`FxStage::cov`) rather than an effect pass.
+    cover: bool,
     run: bool,
     bg: wgpu::BindGroup,
     groups: (u32, u32),
@@ -107,7 +112,7 @@ struct Step {
     /// texture.
     kernel: Vec<(i32, i32, f32)>,
     /// A masked effect's mix: the mask coverage, one value per pixel (`mask::effect_coverage`).
-    coverage: Option<std::sync::Arc<Vec<f32>>>,
+    coverage: Option<std::sync::Arc<filmcraft_render::mask::MaskCover>>,
 }
 
 fn step(code: u32, i1: [u32; 4], p: &[f32]) -> Step {
@@ -150,9 +155,22 @@ fn kernel_texture(device: &wgpu::Device, queue: &wgpu::Queue, kernel: &[(i32, i3
     t.create_view(&Default::default())
 }
 
-/// A masked effect's coverage as a single-channel float texture, row by row from the top.
-fn coverage_texture(device: &wgpu::Device, queue: &wgpu::Queue, cov: &[f32], (w, h): (u32, u32)) -> wgpu::TextureView {
+/// A masked effect's coverage as a single-channel float texture, row by row from the top: the
+/// polygons rasterized by a dispatch of the returned [`Dispatch`] (on the GPU), or, for a coverage
+/// that arrives as pixels, uploaded now.
+fn coverage_texture(
+    stage: &FxStage,
+    device: &wgpu::Device,
+    queue: &wgpu::Queue,
+    cover: &filmcraft_render::mask::MaskCover,
+    (w, h): (u32, u32),
+) -> Option<(wgpu::TextureView, Option<Dispatch>)> {
+    use wgpu::util::DeviceExt;
+    if cover.size != (w as usize, h as usize) {
+        return None;
+    }
     let size = wgpu::Extent3d { width: w, height: h, depth_or_array_layers: 1 };
+    let gpu = !cover.masks.is_empty();
     let t = device.create_texture(&wgpu::TextureDescriptor {
         label: Some("filmcraft-fx-coverage"),
         size,
@@ -160,12 +178,40 @@ fn coverage_texture(device: &wgpu::Device, queue: &wgpu::Queue, cov: &[f32], (w,
         sample_count: 1,
         dimension: wgpu::TextureDimension::D2,
         format: wgpu::TextureFormat::R32Float,
-        usage: wgpu::TextureUsages::TEXTURE_BINDING | wgpu::TextureUsages::COPY_DST,
+        usage: wgpu::TextureUsages::TEXTURE_BINDING | if gpu { wgpu::TextureUsages::STORAGE_BINDING } else { wgpu::TextureUsages::COPY_DST },
         view_formats: &[],
     });
-    let bytes: Vec<u8> = cov.iter().flat_map(|v| v.to_le_bytes()).collect();
-    queue.write_texture(t.as_image_copy(), &bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, size);
-    t.create_view(&Default::default())
+    let view = t.create_view(&Default::default());
+    if !gpu {
+        let cov = cover.raster();
+        if cov.len() != w as usize * h as usize {
+            return None;
+        }
+        let bytes: Vec<u8> = cov.iter().flat_map(|v| v.to_le_bytes()).collect();
+        queue.write_texture(t.as_image_copy(), &bytes, wgpu::TexelCopyBufferLayout { offset: 0, bytes_per_row: Some(w * 4), rows_per_image: Some(h) }, size);
+        return Some((view, None));
+    }
+    let active: Vec<&filmcraft_render::mask::FlatMask> = cover.masks.iter().collect();
+    let (infos, pts, count) = crate::mask::pack(&active);
+    let mut params = Vec::with_capacity(16);
+    for v in [w, h, count, 0] {
+        params.extend_from_slice(&v.to_le_bytes());
+    }
+    let init = |label: &str, contents: &[u8], usage| device.create_buffer_init(&wgpu::util::BufferInitDescriptor { label: Some(label), contents, usage });
+    let ub = init("fx-cov-params", &params, wgpu::BufferUsages::UNIFORM);
+    let mb = init("fx-cov-masks", &infos, wgpu::BufferUsages::STORAGE);
+    let pb = init("fx-cov-pts", &pts, wgpu::BufferUsages::STORAGE);
+    let bg = device.create_bind_group(&wgpu::BindGroupDescriptor {
+        label: Some("fx-coverage"),
+        layout: &stage.cov_bgl,
+        entries: &[
+            wgpu::BindGroupEntry { binding: 0, resource: ub.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 1, resource: mb.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 2, resource: pb.as_entire_binding() },
+            wgpu::BindGroupEntry { binding: 3, resource: wgpu::BindingResource::TextureView(&view) },
+        ],
+    });
+    Some((view, Some(Dispatch { cover: true, run: false, bg, groups: (w.div_ceil(8), h.div_ceil(8)) })))
 }
 
 /// Box passes along x (vertical = false) or y for the radii (radius 0 is a no-op on the CPU).
@@ -444,7 +490,48 @@ impl FxStage {
             multiview_mask: None,
             cache: None,
         });
-        Self { px: compute("fx_px"), run: compute("fx_run"), bgl, source, pool: HashMap::new(), used: HashSet::new(), frames: 0, created: 0 }
+        let cov_shader = device.create_shader_module(wgpu::ShaderModuleDescriptor {
+            label: Some("filmcraft-fx-coverage"),
+            source: wgpu::ShaderSource::Wgsl(concat!(include_str!("mask_common.wgsl"), include_str!("mask_cov.wgsl")).into()),
+        });
+        let buf = |binding: u32, ty: wgpu::BufferBindingType| wgpu::BindGroupLayoutEntry {
+            binding,
+            visibility: wgpu::ShaderStages::COMPUTE,
+            ty: wgpu::BindingType::Buffer { ty, has_dynamic_offset: false, min_binding_size: None },
+            count: None,
+        };
+        let cov_bgl = device.create_bind_group_layout(&wgpu::BindGroupLayoutDescriptor {
+            label: Some("fx-coverage"),
+            entries: &[
+                buf(0, wgpu::BufferBindingType::Uniform),
+                buf(1, wgpu::BufferBindingType::Storage { read_only: true }),
+                buf(2, wgpu::BufferBindingType::Storage { read_only: true }),
+                wgpu::BindGroupLayoutEntry {
+                    binding: 3,
+                    visibility: wgpu::ShaderStages::COMPUTE,
+                    ty: wgpu::BindingType::StorageTexture {
+                        access: wgpu::StorageTextureAccess::WriteOnly,
+                        format: wgpu::TextureFormat::R32Float,
+                        view_dimension: wgpu::TextureViewDimension::D2,
+                    },
+                    count: None,
+                },
+            ],
+        });
+        let cov_pl = device.create_pipeline_layout(&wgpu::PipelineLayoutDescriptor {
+            label: Some("fx-coverage"),
+            bind_group_layouts: &[Some(&cov_bgl)],
+            immediate_size: 0,
+        });
+        let cov = device.create_compute_pipeline(&wgpu::ComputePipelineDescriptor {
+            label: Some("fx-coverage"),
+            layout: Some(&cov_pl),
+            module: &cov_shader,
+            entry_point: Some("main"),
+            compilation_options: Default::default(),
+            cache: None,
+        });
+        Self { px: compute("fx_px"), run: compute("fx_run"), bgl, cov, cov_bgl, source, pool: HashMap::new(), used: HashSet::new(), frames: 0, created: 0 }
     }
 
     /// Start a frame: pooled textures of sizes no layer uses by [`end_frame`](Self::end_frame)
@@ -538,10 +625,14 @@ impl FxStage {
                 (_, _, Some(k)) => k,
                 _ => dummy,
             };
-            let cov = s.coverage.as_ref().filter(|c| c.len() == w as usize * h as usize).map(|c| coverage_texture(device, queue, c, (w, h)));
-            if s.coverage.is_some() && cov.is_none() {
-                return None;
-            }
+            let (cov, cover_dispatch) = match &s.coverage {
+                Some(c) => {
+                    let (view, d) = coverage_texture(self, device, queue, c, (w, h))?;
+                    (Some(view), d)
+                }
+                None => (None, None),
+            };
+            dispatches.extend(cover_dispatch);
             let mut bytes = Vec::with_capacity(128);
             for v in [s.code, w, h, 0].iter().chain(&s.i1) {
                 bytes.extend_from_slice(&v.to_le_bytes());
@@ -573,7 +664,7 @@ impl FxStage {
             } else {
                 (w.div_ceil(16), h.div_ceil(16))
             };
-            dispatches.push(Dispatch { run: s.run, bg, groups });
+            dispatches.push(Dispatch { cover: false, run: s.run, bg, groups });
             cur = dst;
             if s.combine {
                 orig = None;
@@ -613,7 +704,13 @@ impl FxStage {
         }
         let mut pass = enc.begin_compute_pass(&wgpu::ComputePassDescriptor { label: Some("fx"), timestamp_writes: None });
         for d in &job.dispatches {
-            pass.set_pipeline(if d.run { &self.run } else { &self.px });
+            pass.set_pipeline(if d.cover {
+                &self.cov
+            } else if d.run {
+                &self.run
+            } else {
+                &self.px
+            });
             pass.set_bind_group(0, &d.bg, &[]);
             pass.dispatch_workgroups(d.groups.0, d.groups.1, 1);
         }

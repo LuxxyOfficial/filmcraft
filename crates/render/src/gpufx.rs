@@ -38,9 +38,9 @@ pub const HDR_GPU_EFFECTS: &[&str] = &["gaussian_blur"];
 #[derive(Clone, Debug, PartialEq)]
 pub enum FxOp {
     /// An effect limited to its masks (`mask::apply_effect`): `lerp(original, op(original), coverage)`
-    /// per pixel and channel. The coverage is the masks' (`mask::effect_coverage`), one value per
-    /// pixel of the working image.
-    Masked(Box<FxOp>, Arc<Vec<f32>>),
+    /// per pixel and channel. The coverage is the masks' ([`crate::mask::MaskCover`]) over the
+    /// working image: a GPU rasterizes it itself, the CPU on first use.
+    Masked(Box<FxOp>, Arc<crate::mask::MaskCover>),
     BrightnessContrast {
         br: f32,
         co: f32,
@@ -734,7 +734,8 @@ impl FxOp {
             return;
         }
         match self {
-            FxOp::Masked(op, cov) => {
+            FxOp::Masked(op, cover) => {
+                let cov = cover.raster();
                 if cov.len() == img.w * img.h {
                     let original = img.clone();
                     op.apply(img);

@@ -701,8 +701,9 @@ impl Exporter {
                     at(&stages).saturating_sub(at(&self.eta_stats.0)) / 1_000_000
                 };
                 let old = &self.eta_stats.1;
+                let at = self.pipe.rate.tick_of(self.next).seconds();
                 log::info!(
-                    "export estimate moved from {}s to {}s left; the last {secs:.0}s ran at {fps:.1} fps; in that time: render {} ms, encode {} ms, waiting for render {} ms; decoders {} samples in {:.0} ms, {} seeks, {} cache misses; the slowest batch since the last progress line took {:.1}s",
+                    "export estimate moved from {}s to {}s left; the last {secs:.0}s ran at {fps:.1} fps, up to {at:.0}s on the timeline; in that time: render {} ms, encode {} ms, waiting for render {} ms; decoders {} samples in {:.0} ms, {} seeks, {} cache misses; the slowest batch since the last progress line took {:.1}s",
                     a.as_secs(),
                     b.as_secs(),
                     ms(crate::stats::Stage::Render),

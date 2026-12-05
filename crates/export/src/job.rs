@@ -263,6 +263,8 @@ pub struct Exporter {
     logged: web_time::Instant,
     /// The ETA the UI shows, sampled every 10 s: when, the ETA, and the frames done then.
     eta_seen: (web_time::Instant, Option<std::time::Duration>, i64),
+    /// The stage times and decoder counters at that sample, to say where the next ten seconds went.
+    eta_stats: (Vec<(crate::stats::Stage, u64)>, filmcraft_codecs::GopStats),
     /// Since the last progress line: frames done then, and the slowest batch (time, first frame).
     window: (i64, std::time::Duration, i64),
     /// Process-wide counters when the export began, so its log line reports this export only.
@@ -431,6 +433,7 @@ impl Exporter {
             t0: web_time::Instant::now(),
             logged: web_time::Instant::now(),
             eta_seen: (web_time::Instant::now(), None, f0),
+            eta_stats: (crate::stats::stage_times(), filmcraft_codecs::gop_stats()),
             window: (f0, std::time::Duration::ZERO, f0),
             start: RunStart::now(),
             settings,
@@ -689,16 +692,30 @@ impl Exporter {
             let secs = self.eta_seen.0.elapsed().as_secs_f64();
             let eta = progress.eta();
             let fps = (self.next - self.eta_seen.2) as f64 / secs.max(1e-6);
+            let (stages, gop) = (crate::stats::stage_times(), filmcraft_codecs::gop_stats());
             if let (Some(a), Some(b)) = (self.eta_seen.1, eta)
                 && (b.as_secs_f64() > a.as_secs_f64() * 1.5 || b.as_secs_f64() < a.as_secs_f64() / 1.5)
             {
+                let ms = |s: crate::stats::Stage| {
+                    let at = |v: &[(crate::stats::Stage, u64)]| v.iter().find(|x| x.0 == s).map_or(0, |x| x.1);
+                    at(&stages).saturating_sub(at(&self.eta_stats.0)) / 1_000_000
+                };
+                let old = &self.eta_stats.1;
                 log::info!(
-                    "export estimate moved from {}s to {}s left; the last {secs:.0}s ran at {fps:.1} fps; the slowest batch since the last progress line took {:.1}s",
+                    "export estimate moved from {}s to {}s left; the last {secs:.0}s ran at {fps:.1} fps; in that time: render {} ms, encode {} ms, waiting for render {} ms; decoders {} samples in {:.0} ms, {} seeks, {} cache misses; the slowest batch since the last progress line took {:.1}s",
                     a.as_secs(),
                     b.as_secs(),
+                    ms(crate::stats::Stage::Render),
+                    ms(crate::stats::Stage::Encode),
+                    ms(crate::stats::Stage::Wait),
+                    gop.decoded.saturating_sub(old.decoded),
+                    gop.decode_ns.saturating_sub(old.decode_ns) as f64 / 1e6,
+                    gop.seeks.saturating_sub(old.seeks),
+                    gop.misses.saturating_sub(old.misses),
                     self.window.1.as_secs_f64()
                 );
             }
+            self.eta_stats = (stages, gop);
             self.eta_seen = (web_time::Instant::now(), eta, self.next);
         }
         // a line a minute, so an export that is stopped early still says how it was going: the speed

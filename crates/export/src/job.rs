@@ -261,6 +261,8 @@ pub struct Exporter {
     t0: web_time::Instant,
     /// When the progress line was last logged.
     logged: web_time::Instant,
+    /// The ETA the UI shows, sampled every 10 s: when, the ETA, and the frames done then.
+    eta_seen: (web_time::Instant, Option<std::time::Duration>, i64),
     /// Since the last progress line: frames done then, and the slowest batch (time, first frame).
     window: (i64, std::time::Duration, i64),
     /// Process-wide counters when the export began, so its log line reports this export only.
@@ -428,6 +430,7 @@ impl Exporter {
             at: None,
             t0: web_time::Instant::now(),
             logged: web_time::Instant::now(),
+            eta_seen: (web_time::Instant::now(), None, f0),
             window: (f0, std::time::Duration::ZERO, f0),
             start: RunStart::now(),
             settings,
@@ -679,6 +682,24 @@ impl Exporter {
         if took > self.window.1 {
             self.window.1 = took;
             self.window.2 = first;
+        }
+        // the estimate the UI shows, every 10 s; a line when it moves by half or more, with the speed
+        // it moved on, so an estimate that jumps can be told from a job that slowed down
+        if self.eta_seen.0.elapsed().as_secs() >= 10 {
+            let secs = self.eta_seen.0.elapsed().as_secs_f64();
+            let eta = progress.eta();
+            let fps = (self.next - self.eta_seen.2) as f64 / secs.max(1e-6);
+            if let (Some(a), Some(b)) = (self.eta_seen.1, eta)
+                && (b.as_secs_f64() > a.as_secs_f64() * 1.5 || b.as_secs_f64() < a.as_secs_f64() / 1.5)
+            {
+                log::info!(
+                    "export estimate moved from {}s to {}s left; the last {secs:.0}s ran at {fps:.1} fps; the slowest batch since the last progress line took {:.1}s",
+                    a.as_secs(),
+                    b.as_secs(),
+                    self.window.1.as_secs_f64()
+                );
+            }
+            self.eta_seen = (web_time::Instant::now(), eta, self.next);
         }
         // a line a minute, so an export that is stopped early still says how it was going: the speed
         // of the last minute, its slowest batch and where on the timeline that was, the CPU frames

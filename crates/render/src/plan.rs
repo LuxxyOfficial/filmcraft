@@ -350,9 +350,9 @@ pub fn cpu_frame_reason(project: &Project, seq_id: ItemId, t: Tick, opts: Render
                 .effects
                 .iter()
                 .filter(|e| e.enabled && e.def().is_some_and(|d| !d.intrinsic) && !filmcraft_project::graphic::is_layer(e))
-                .find(|e| e.masks.iter().any(|m| m.mode != filmcraft_project::MaskMode::None) || !crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str()))
+                .find(|e| !crate::gpufx::GPU_EFFECTS.contains(&e.effect.as_str()))
                 .map_or("?", |e| e.effect.as_str());
-            return Some(format!("the effect {name}, which the GPU does not run unmasked"));
+            return Some(format!("the effect {name}, which the GPU does not run"));
         }
         if gpu_chain(project, i, opts).is_some_and(|c| c.iter().any(|e| !crate::gpufx::HDR_GPU_EFFECTS.contains(&e.effect.as_str()))) {
             return Some("an effect that is not yet run on the GPU for HDR".into());

@@ -254,6 +254,7 @@ impl Pipeline {
                     break;
                 }
             }
+            log::info!("export: {} GPU renderers on {} render threads", list.len(), rayon::current_num_threads());
             RendererPool::new(list)
         };
         // what `finish` would do to a rendered frame besides encoding it to 8-bit over black: nothing

@@ -926,6 +926,11 @@ impl GpuCompositor {
         out
     }
 
+    /// Whether the GPU effect stage was built on this device.
+    pub(crate) fn has_fx(&self) -> bool {
+        self.fx.is_some()
+    }
+
     fn render_plan(&mut self, plan: &FramePlan, prep: Option<&PreparedPlan>, clear: bool, resolve: bool) -> (wgpu::TextureView, (u32, u32)) {
         let owned;
         let (w, h, layers): (u32, u32, &[PlanLayer]) = match plan {
@@ -965,7 +970,9 @@ impl GpuCompositor {
                 if self.fx.is_some() && lfx.size.0.max(lfx.size.1) <= max_side {
                     return None;
                 }
+                let started = std::time::Instant::now();
                 let img = filmcraft_render::plan::effect_image(&l.frame, lfx);
+                export_renderer::timing::add_cpu_fx(1, started.elapsed());
                 Some(PlanLayer::new(Arc::new(VideoFrame::rgba_f32(img.w as u32, img.h as u32, img.px)), l.matrix, l.opacity, l.blend))
             })
             .collect();

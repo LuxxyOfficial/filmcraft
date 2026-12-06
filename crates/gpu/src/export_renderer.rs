@@ -80,6 +80,22 @@ pub mod timing {
         add(&READ_NS, d);
     }
 
+    static CPU_FX_LAYERS: AtomicU64 = AtomicU64::new(0);
+    static CPU_FX_NS: AtomicU64 = AtomicU64::new(0);
+
+    /// Layers whose effects were worked out on the CPU inside a GPU frame (no effect stage, or a
+    /// picture too large for a texture), and how long that took.
+    pub(crate) fn add_cpu_fx(layers: u64, d: Duration) {
+        CPU_FX_LAYERS.fetch_add(layers, Ordering::Relaxed);
+        add(&CPU_FX_NS, d);
+    }
+
+    /// Whether this frame is one of the few that are measured with the GPU waited for between
+    /// drawing and reading back (one in 120).
+    pub(crate) fn sample_due() -> bool {
+        FRAMES.load(Ordering::Relaxed) % 120 == 60
+    }
+
     static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; 5])>> = std::sync::Mutex::new(None);
 
     /// Once a minute, say where the time of an HDR export frame went (summed over the render
@@ -103,12 +119,14 @@ pub mod timing {
         let frames = now[4].saturating_sub(before[4]).max(1) as f64;
         let ms = |i: usize| now[i].saturating_sub(before[i]) as f64 / 1e6 / frames;
         log::info!(
-            "GPU export frames, last minute: {} frames; per frame, on a render thread: planning and decoding {:.1} ms, preparing pictures {:.1} ms, upload and draw {:.1} ms, convert and read back (waits for the GPU) {:.1} ms",
+            "GPU export frames, last minute: {} frames; per frame, on a render thread: planning and decoding {:.1} ms, preparing pictures {:.1} ms, upload and draw {:.1} ms, convert and read back (waits for the GPU) {:.1} ms; layer effects worked out on the CPU inside GPU frames so far: {} layers, {:.1} s",
             frames as u64,
             ms(0),
             ms(1),
             ms(2),
-            ms(3)
+            ms(3),
+            CPU_FX_LAYERS.load(Ordering::Relaxed),
+            CPU_FX_NS.load(Ordering::Relaxed) as f64 / 1e9
         );
         *last = Some((std::time::Instant::now(), now));
     }
@@ -198,6 +216,10 @@ impl ExportRenderer {
             return None;
         }
         let compositor = GpuCompositor::new(&device, &queue);
+        log::info!(
+            "export device: GPU effect stage {}",
+            if compositor.has_fx() { "available" } else { "NOT available: layer effects will be worked out on the CPU" }
+        );
         Some(Self { _instance: instance, device, queue, compositor })
     }
 

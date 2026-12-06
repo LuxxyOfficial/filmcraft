@@ -166,6 +166,29 @@ impl GpuCompositor {
         let t = std::time::Instant::now();
         self.render_plan(plan, prep, true, false);
         crate::export_renderer::timing::add_draw(t.elapsed());
+        // one frame in 120 is measured with the GPU waited for here, to say how long the layers' drawing
+        // and effects take on the GPU itself, apart from the conversion and read-back that follow
+        if crate::export_renderer::timing::sample_due() {
+            let submitted = t.elapsed();
+            let waited = std::time::Instant::now();
+            let _ = self.device.poll(wgpu::PollType::wait_indefinitely());
+            let layers = match plan {
+                filmcraft_render::plan::FramePlan::Layers { layers, .. } => layers
+                    .iter()
+                    .map(|l| {
+                        let ops = l.fx.as_ref().map_or_else(|| "no effects".to_string(), |f| format!("{:?}", f.ops));
+                        format!("{}x{} {}", l.frame.width, l.frame.height, ops.chars().take(200).collect::<String>())
+                    })
+                    .collect::<Vec<_>>()
+                    .join(" | "),
+                _ => "not a layer plan".into(),
+            };
+            log::info!(
+                "GPU export frame sample: recording and upload took {:.1} ms on the CPU, then the GPU needed {:.1} ms more to finish drawing and effects (other frames queued on the device included); layers: {layers}",
+                submitted.as_secs_f64() * 1e3,
+                waited.elapsed().as_secs_f64() * 1e3
+            );
+        }
         let read = std::time::Instant::now();
         let pic = self.read_accumulator_p010(params);
         crate::export_renderer::timing::add_read(read.elapsed());

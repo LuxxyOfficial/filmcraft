@@ -165,7 +165,10 @@ impl GpuCompositor {
     ) -> Option<P010Picture> {
         let t = std::time::Instant::now();
         self.render_plan(plan, prep, true, false);
+        crate::export_renderer::timing::add_draw(t.elapsed());
+        let read = std::time::Instant::now();
         let pic = self.read_accumulator_p010(params);
+        crate::export_renderer::timing::add_read(read.elapsed());
         crate::export_renderer::timing::add_submit(t.elapsed());
         pic
     }

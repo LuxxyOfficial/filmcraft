@@ -729,11 +729,12 @@ impl Exporter {
             let recent = (self.next - self.window.0) as f64 / minute.max(1e-6);
             let at = self.pipe.rate.tick_of(self.window.2).seconds();
             log::info!(
-                "export progress: {done} of {} frames in {secs:.0}s ({:.1} fps overall, {recent:.1} fps in the last minute; slowest batch {:.1}s at {at:.0}s on the timeline); CPU frames so far: {}; {}",
+                "export progress: {done} of {} frames in {secs:.0}s ({:.1} fps overall, {recent:.1} fps in the last minute; slowest batch {:.1}s at {at:.0}s on the timeline); CPU frames so far: {}; render threads waited {:.0}s in all for a free GPU renderer; {}",
                 self.f1 - self.f0,
                 done as f64 / secs.max(1e-6),
                 self.window.1.as_secs_f64(),
                 crate::stats::cpu_frame_reasons(),
+                crate::stats::export_lock_wait().as_secs_f64(),
                 self.start.summary()
             );
             self.window = (self.next, std::time::Duration::ZERO, self.next);

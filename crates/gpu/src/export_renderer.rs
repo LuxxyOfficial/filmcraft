@@ -26,6 +26,10 @@ pub mod timing {
     static MAP_WAIT_NS: AtomicU64 = AtomicU64::new(0);
     static CONVERT_NS: AtomicU64 = AtomicU64::new(0);
     static FRAMES: AtomicU64 = AtomicU64::new(0);
+    static PLAN_NS: AtomicU64 = AtomicU64::new(0);
+    static PREP_NS: AtomicU64 = AtomicU64::new(0);
+    static DRAW_NS: AtomicU64 = AtomicU64::new(0);
+    static READ_NS: AtomicU64 = AtomicU64::new(0);
 
     /// Totals since the last [`reset`].
     #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,6 +58,59 @@ pub mod timing {
 
     pub(crate) fn add_convert(d: Duration) {
         add(&CONVERT_NS, d);
+    }
+
+    /// Planning a frame (this is where its source pictures are fetched and decoded).
+    pub(crate) fn add_plan(d: Duration) {
+        add(&PLAN_NS, d);
+    }
+
+    /// Preparing a frame's pictures for upload.
+    pub(crate) fn add_prep(d: Duration) {
+        add(&PREP_NS, d);
+    }
+
+    /// Uploading and drawing the layers (recording and submitting).
+    pub(crate) fn add_draw(d: Duration) {
+        add(&DRAW_NS, d);
+    }
+
+    /// Converting to P010 and reading it back: includes waiting for the GPU to finish the frame.
+    pub(crate) fn add_read(d: Duration) {
+        add(&READ_NS, d);
+    }
+
+    static LAST: std::sync::Mutex<Option<(std::time::Instant, [u64; 5])>> = std::sync::Mutex::new(None);
+
+    /// Once a minute, say where the time of an HDR export frame went (summed over the render
+    /// threads, so per frame it is each thread's latency, with several frames in flight at once).
+    pub(crate) fn log_now_and_then() {
+        let mut last = LAST.lock().unwrap_or_else(|e| e.into_inner());
+        let now = [
+            PLAN_NS.load(Ordering::Relaxed),
+            PREP_NS.load(Ordering::Relaxed),
+            DRAW_NS.load(Ordering::Relaxed),
+            READ_NS.load(Ordering::Relaxed),
+            FRAMES.load(Ordering::Relaxed),
+        ];
+        let Some((at, before)) = *last else {
+            *last = Some((std::time::Instant::now(), now));
+            return;
+        };
+        if at.elapsed().as_secs() < 60 {
+            return;
+        }
+        let frames = now[4].saturating_sub(before[4]).max(1) as f64;
+        let ms = |i: usize| now[i].saturating_sub(before[i]) as f64 / 1e6 / frames;
+        log::info!(
+            "GPU export frames, last minute: {} frames; per frame, on a render thread: planning and decoding {:.1} ms, preparing pictures {:.1} ms, upload and draw {:.1} ms, convert and read back (waits for the GPU) {:.1} ms",
+            frames as u64,
+            ms(0),
+            ms(1),
+            ms(2),
+            ms(3)
+        );
+        *last = Some((std::time::Instant::now(), now));
     }
 
     pub(crate) fn add_frame() {
@@ -221,7 +278,9 @@ impl ExportRenderer {
         sources: &dyn SourceProvider,
         params: crate::P010Params,
     ) -> Option<(usize, usize, Vec<u8>)> {
+        let started = std::time::Instant::now();
         let plan = plan_frame(project, seq, t, opts, self.compositor.caps(), sources);
+        timing::add_plan(started.elapsed());
         match &plan {
             // a CPU image goes through the export's own conversion
             FramePlan::Image(_) => None,
@@ -229,12 +288,15 @@ impl ExportRenderer {
                 if device_failed() {
                     return None;
                 }
+                let started = std::time::Instant::now();
                 let prep = prepare_with(&plan, self.compositor.uploads_raw_16bit());
+                timing::add_prep(started.elapsed());
                 let pic = self.compositor.render_export_p010_prepared(&plan, Some(&prep), params)?;
                 if device_failed() {
                     return None;
                 }
                 timing::add_frame();
+                timing::log_now_and_then();
                 Some((pic.w as usize, pic.h as usize, pic.to_bytes()))
             }
         }

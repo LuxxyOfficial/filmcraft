@@ -761,6 +761,27 @@ impl GpuCompositor {
         key
     }
 
+    /// Keep only the `keep` most recent uploads. An export's frames are each seen once, so the
+    /// preview's 24 would hold 24 decoded 4K pictures in GPU memory per renderer for nothing.
+    pub fn trim_uploads(&mut self, keep: usize) {
+        if self.uploads.len() > keep {
+            let mut v: Vec<(u64, (usize, u32, u32))> = self.uploads.iter().map(|(k, u)| (u.last_used, *k)).collect();
+            v.sort_unstable();
+            for (_, k) in v.into_iter().take(self.uploads.len() - keep) {
+                self.uploads.remove(&k);
+            }
+        }
+    }
+
+    /// Give back every texture that is only kept for reuse (after the device ran out of memory).
+    pub fn release_memory(&mut self) {
+        self.uploads.clear();
+        self.backdrop = None;
+        if let Some(fx) = self.fx.as_mut() {
+            fx.release();
+        }
+    }
+
     /// Keep the most recent uploads (enough for several stacked layers + playback lookahead).
     fn evict_uploads(&mut self) {
         if self.uploads.len() > 24 {

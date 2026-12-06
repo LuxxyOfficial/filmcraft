@@ -552,6 +552,11 @@ impl FxStage {
         }
     }
 
+    /// Drop every pooled working texture (they are made again by the next layer that needs them).
+    pub(crate) fn release(&mut self) {
+        self.pool.clear();
+    }
+
     #[cfg(test)]
     pub(crate) fn created(&self) -> u64 {
         self.created

@@ -152,6 +152,43 @@ pub mod timing {
 /// renderer and lives in a `OnceLock`, so it is not recreated in this process.
 static DEVICE_FAILED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
+/// Bumped by every error the device reports: a frame drawn while it moved is not trusted.
+static ERROR_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// Bumped by every out-of-memory error: each renderer then gives back its reusable textures.
+static MEMORY_EPOCH: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// When the device last reported running out of memory: errors that follow within seconds are the
+/// fallout of the failed allocation (a texture that was never made is then used).
+static LAST_OOM: std::sync::Mutex<Option<std::time::Instant>> = std::sync::Mutex::new(None);
+/// Frames in a row that were not trusted.
+static BAD_FRAMES: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Frames in a row that may be lost before the GPU is given up for this session.
+const BAD_FRAMES_MAX: u32 = 64;
+/// Pictures a renderer keeps uploaded between export frames (a frame's own layers come on top).
+const EXPORT_UPLOADS_KEPT: usize = 4;
+
+fn oom_episode() -> bool {
+    LAST_OOM.lock().unwrap_or_else(|e| e.into_inner()).is_some_and(|t| t.elapsed() < std::time::Duration::from_secs(5))
+}
+
+/// An error the shared device reported. Running out of memory costs the frames drawn around it
+/// (they go to the CPU) and makes every renderer give its spare textures back; it does not end
+/// GPU rendering. Any other error, or a lost device, still does.
+fn device_error(e: &wgpu::Error) {
+    use std::sync::atomic::Ordering;
+    if matches!(e, wgpu::Error::OutOfMemory { .. }) {
+        ERROR_EPOCH.fetch_add(1, Ordering::SeqCst);
+        let n = MEMORY_EPOCH.fetch_add(1, Ordering::SeqCst);
+        *LAST_OOM.lock().unwrap_or_else(|e| e.into_inner()) = Some(std::time::Instant::now());
+        if n.is_multiple_of(20) {
+            log::warn!("export device ran out of memory ({} times so far): giving back spare textures; the frames drawn around it render on the CPU", n + 1);
+        }
+    } else if oom_episode() {
+        ERROR_EPOCH.fetch_add(1, Ordering::SeqCst);
+    } else {
+        mark_device_failed(&format!("GPU error: {e}"));
+    }
+}
+
 /// Retire the shared export device, logging the first reason only.
 fn mark_device_failed(why: &str) {
     if !DEVICE_FAILED.swap(true, std::sync::atomic::Ordering::SeqCst) {
@@ -163,6 +200,22 @@ fn device_failed() -> bool {
     DEVICE_FAILED.load(std::sync::atomic::Ordering::SeqCst)
 }
 
+/// Whether the frame that started at `epoch` can be trusted; counts the frames that cannot.
+fn frame_trusted(epoch: u64) -> bool {
+    use std::sync::atomic::Ordering;
+    if device_failed() {
+        return false;
+    }
+    if ERROR_EPOCH.load(Ordering::SeqCst) == epoch {
+        BAD_FRAMES.store(0, Ordering::SeqCst);
+        return true;
+    }
+    if BAD_FRAMES.fetch_add(1, Ordering::SeqCst) + 1 >= BAD_FRAMES_MAX {
+        mark_device_failed(&format!("{BAD_FRAMES_MAX} frames in a row hit GPU errors"));
+    }
+    false
+}
+
 pub struct ExportRenderer {
     _instance: wgpu::Instance,
     #[expect(dead_code, reason = "kept for future frame-accuracy flows (readback fences)")]
@@ -170,6 +223,7 @@ pub struct ExportRenderer {
     #[expect(dead_code, reason = "kept for future frame-accuracy flows (readback fences)")]
     queue: wgpu::Queue,
     compositor: GpuCompositor,
+    memory_epoch: u64,
 }
 
 impl ExportRenderer {
@@ -206,7 +260,7 @@ impl ExportRenderer {
                 let (device, queue) = pollster::block_on(adapter.request_device(&desc)).ok()?;
                 // wgpu's default handler panics on a validation or out-of-memory error; log it and
                 // send the remaining frames to the CPU instead.
-                device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| mark_device_failed(&format!("GPU error: {e}"))));
+                device.on_uncaptured_error(std::sync::Arc::new(|e: wgpu::Error| device_error(&e)));
                 device.set_device_lost_callback(|reason, msg| mark_device_failed(&format!("GPU device lost ({reason:?}): {msg}")));
                 Some((instance, device, queue))
             })
@@ -220,7 +274,21 @@ impl ExportRenderer {
             "export device: GPU effect stage {}",
             if compositor.has_fx() { "available" } else { "NOT available: layer effects will be worked out on the CPU" }
         );
-        Some(Self { _instance: instance, device, queue, compositor })
+        Some(Self { _instance: instance, device, queue, compositor, memory_epoch: MEMORY_EPOCH.load(std::sync::atomic::Ordering::SeqCst) })
+    }
+
+    /// Start of an export frame: give back the spare textures if the device ran out of memory
+    /// since this renderer's last frame, keep only a few uploaded pictures, and note the error
+    /// count the frame has to finish with.
+    fn begin_frame(&mut self) -> u64 {
+        use std::sync::atomic::Ordering;
+        let mem = MEMORY_EPOCH.load(Ordering::SeqCst);
+        if mem != self.memory_epoch {
+            self.memory_epoch = mem;
+            self.compositor.release_memory();
+        }
+        self.compositor.trim_uploads(EXPORT_UPLOADS_KEPT);
+        ERROR_EPOCH.load(Ordering::SeqCst)
     }
 
     /// What this renderer's device runs: frames are planned with it, here and by the export
@@ -232,6 +300,7 @@ impl ExportRenderer {
     /// One frame as `render_sequence` would return it (premultiplied linear-light RGBA at the
     /// render size), or `None` when this frame must go to the CPU renderer.
     pub fn render(&mut self, project: &Project, seq: ItemId, t: Tick, opts: RenderOptions, sources: &dyn SourceProvider) -> Option<Image> {
+        let epoch = self.begin_frame();
         let plan = plan_frame(project, seq, t, opts, self.compositor.caps(), sources);
         match &plan {
             // Already the CPU image: return it unchanged instead of rendering it twice.
@@ -244,7 +313,7 @@ impl ExportRenderer {
                 let prep = prepare_with(&plan, self.compositor.uploads_raw_16bit());
                 let (w, h, px) = self.compositor.render_export_prepared(&plan, Some(&prep))?;
                 // an error reported while this frame was drawn leaves its pixels untrusted
-                if device_failed() {
+                if !frame_trusted(epoch) {
                     return None;
                 }
                 timing::add_frame();
@@ -265,6 +334,7 @@ impl ExportRenderer {
         opts: RenderOptions,
         sources: &dyn SourceProvider,
     ) -> Option<(usize, usize, Vec<u8>)> {
+        let epoch = self.begin_frame();
         let plan = plan_frame(project, seq, t, opts, self.compositor.caps(), sources);
         match &plan {
             // Already the CPU image: encode it here.
@@ -276,7 +346,7 @@ impl ExportRenderer {
                 // 10-bit planes as their codes where the device takes 16-bit normalized textures
                 let prep = prepare_with(&plan, self.compositor.uploads_raw_16bit());
                 let (w, h, px) = self.compositor.render_export_rgba8_prepared(&plan, Some(&prep))?;
-                if device_failed() {
+                if !frame_trusted(epoch) {
                     return None;
                 }
                 timing::add_frame();
@@ -300,6 +370,7 @@ impl ExportRenderer {
         sources: &dyn SourceProvider,
         params: crate::P010Params,
     ) -> Option<(usize, usize, Vec<u8>)> {
+        let epoch = self.begin_frame();
         let started = std::time::Instant::now();
         let plan = plan_frame(project, seq, t, opts, self.compositor.caps(), sources);
         timing::add_plan(started.elapsed());
@@ -314,7 +385,7 @@ impl ExportRenderer {
                 let prep = prepare_with(&plan, self.compositor.uploads_raw_16bit());
                 timing::add_prep(started.elapsed());
                 let pic = self.compositor.render_export_p010_prepared(&plan, Some(&prep), params)?;
-                if device_failed() {
+                if !frame_trusted(epoch) {
                     return None;
                 }
                 timing::add_frame();

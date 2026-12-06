@@ -34,7 +34,16 @@ pub(crate) fn pack(active: &[&FlatMask]) -> (Vec<u8>, Vec<u8>, u32) {
         for v in [start, m.pts.len() as u32, m.mode.index(), u32::from(m.inverted)] {
             infos.extend_from_slice(&v.to_le_bytes());
         }
-        for v in [m.feather, m.expansion, m.opacity, 0.0] {
+        // the polygon's box grown by the band the shader looks at (`mask_common.wgsl`, `mask_value`)
+        let band = m.expansion.abs() + m.feather.max(1.0) * 0.5 + 1.0;
+        let (mut lo, mut hi) = ([f32::MAX; 2], [f32::MIN; 2]);
+        for q in &m.pts {
+            for k in 0..2 {
+                lo[k] = lo[k].min(q[k]);
+                hi[k] = hi[k].max(q[k]);
+            }
+        }
+        for v in [m.feather, m.expansion, m.opacity, lo[0] - band, lo[1] - band, hi[0] + band, hi[1] + band] {
             infos.extend_from_slice(&v.to_le_bytes());
         }
     }

@@ -8,7 +8,12 @@ struct MaskInfo {
     feather: f32,
     expansion: f32,
     opacity: f32,
-    _pad: f32,
+    // The polygon's bounding box grown by the band `mask_value` looks at: outside it the distance
+    // is the band and the winding is zero, so the pixel needs no walk over the segments.
+    box_x0: f32,
+    box_y0: f32,
+    box_x1: f32,
+    box_y1: f32,
 };
 
 fn falloff(s: f32, feather: f32) -> f32 {
@@ -53,7 +58,8 @@ fn seg_dist2(p: vec2<f32>, a: vec2<f32>, b: vec2<f32>) -> f32 {
 fn mask_value(m: MaskInfo, p: vec2<f32>) -> f32 {
     let band = abs(m.expansion) + max(m.feather, 1.0) * 0.5 + 1.0;
     var sd = -band;
-    if (m.len >= 3u) {
+    let inside_box = p.x >= m.box_x0 && p.x <= m.box_x1 && p.y >= m.box_y0 && p.y <= m.box_y1;
+    if (m.len >= 3u && inside_box) {
         var wind = 0;
         var d2 = band * band;
         for (var i = 0u; i < m.len; i = i + 1u) {

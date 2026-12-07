@@ -1029,8 +1029,9 @@ impl GpuCompositor {
                 color: l.frame.color,
                 input: None,
             });
-            // HDR / wide-gamut Y'CbCr: the planner's input transform, in the shader (#965)
-            let src = SrcInfo { input: l.input.as_ref().filter(|_| src.kind == 2).and_then(|t| t.gpu_params()), ..src };
+            // HDR / wide-gamut Y'CbCr, and 8-bit RGB pictures (stills) on an HDR sequence: the planner's
+            // input transform, in the shader (#965)
+            let src = SrcInfo { input: l.input.as_ref().filter(|_| src.kind == 2 || src.kind == 0).and_then(|t| t.gpu_params()), ..src };
             let views = self.uploads.get(k).map_or_else(|| std::array::from_fn(|_| self.dummy.clone()), |up| up.views.clone());
             let job = match &l.fx {
                 Some(lfx) => {

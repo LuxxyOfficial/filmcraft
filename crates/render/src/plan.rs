@@ -729,10 +729,33 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
         }
     }
     // CPU-rendered layer (standard effects): drawn by the GPU as a pre-rendered canvas image.
+    note_cpu_layer(project, item);
     let tc = filmcraft_time::format_time(t, seq.settings.frame_rate, seq.settings.drop_frame, filmcraft_time::TimeDisplay::Timecode, 48_000);
     if let Some((img, op2, _)) = crate::item_layer(project, seq, item, t, opts, sources, &tc) {
         out.push(PlanLayer::new(cpu_frame(img), Affine::IDENTITY, op2 * extra_opacity, bl));
     }
+}
+
+static CPU_LAYERS: std::sync::Mutex<std::collections::BTreeMap<String, u64>> = std::sync::Mutex::new(std::collections::BTreeMap::new());
+
+/// A layer of a GPU frame that was worked out on the CPU and handed to the GPU as a picture,
+/// with its clip's name and what kind of clip it is (the log names them: each costs a CPU
+/// colour conversion or effect pass of the whole picture, then an upload).
+fn note_cpu_layer(project: &Project, item: &TrackItem) {
+    let kind = match project.item(item.item).map(|p| &p.kind) {
+        Some(ItemKind::Graphic { .. }) => "graphic",
+        Some(ItemKind::Sequence { .. }) => "nested sequence",
+        Some(_) if item.has_opacity_masks() => "clip with an opacity mask",
+        Some(_) => "clip whose colour, speed blending or effects the GPU does not run",
+        None => "missing media",
+    };
+    *CPU_LAYERS.lock().unwrap_or_else(|e| e.into_inner()).entry(format!("{:?} ({kind})", item.name)).or_default() += 1;
+}
+
+/// The layers worked out on the CPU inside GPU frames so far, by clip: "n name (kind), ..." ("none" without any).
+pub fn cpu_layer_reasons() -> String {
+    let m = CPU_LAYERS.lock().unwrap_or_else(|e| e.into_inner());
+    if m.is_empty() { "none".into() } else { m.iter().map(|(k, v)| format!("{v} {k}")).collect::<Vec<_>>().join(", ") }
 }
 
 /// Maps a `w`×`h` frame's pixels to the frame turned clockwise by `q` quarter turns, as

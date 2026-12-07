@@ -654,6 +654,58 @@ fn hdr_working_space_export_gpu_matches_cpu() {
     assert!(brightest > 20.0, "the ramp never reached HDR highlights ({brightest})");
 }
 
+/// An 8-bit RGB picture (a still image) on an HDR sequence, read back in working units as an
+/// export does: the shader's gamut and tone stages on the sRGB texture's linear light match the
+/// CPU running the same `InputTransform`, so the still no longer has to be converted on the CPU.
+#[test]
+fn rgb_still_on_an_hdr_sequence_gpu_matches_cpu() {
+    use filmcraft_color::{ColorInfo, ColorPipeline, ColorSpace, InputTransform, WorkingSpace};
+    let Some((dev, q)) = device() else {
+        eprintln!("no GPU adapter; skipping");
+        return;
+    };
+    let mut c = GpuCompositor::new(&dev, &q);
+    // a grey ramp under saturated colours, the last rows partly transparent
+    let (w, h) = (256u32, 6u32);
+    let mut px = Vec::new();
+    for row in 0..h {
+        for x in 0..w {
+            let v = x as u8;
+            let rgb = match row {
+                0 | 4 => [v, v, v],
+                1 => [v, 0, 255 - v],
+                2 => [255, v, 0],
+                3 => [0, 255 - v, v],
+                _ => [v, 255 - v, 128],
+            };
+            px.extend_from_slice(&[rgb[0], rgb[1], rgb[2], if row >= 4 { 100 + x as u8 / 2 } else { 255 }]);
+        }
+    }
+    let frame =
+        Arc::new(VideoFrame { width: w, height: h, data: PixelData::Rgba8(Arc::new(px)), color: ColorInfo::SRGB_FULL, par: (1, 1), pts: Default::default() });
+    for working in [WorkingSpace::Rec2100Pq, WorkingSpace::Rec2100Hlg] {
+        let pipe = ColorPipeline { working, wide_gamut: false, auto_tone_map: true };
+        let t = Arc::new(InputTransform::new(ColorSpace::from_info(&frame.color), Range::Full, &pipe, None));
+        assert!(t.gpu_params().is_some(), "{working:?}");
+        let layer = PlanLayer { input: Some(t), ..PlanLayer::new(frame.clone(), Affine::IDENTITY, 1.0, Blend::Normal) };
+        let plan = FramePlan::Layers { width: w as usize, height: h as usize, layers: vec![layer] };
+        let cpu = execute_cpu(&plan);
+        let prep = prepare_with(&plan, c.uploads_raw_16bit());
+        let (gw, gh, gpu) = c.render_export_prepared(&plan, Some(&prep)).expect("readback");
+        assert_eq!((gw as usize, gh as usize, gpu.len()), (cpu.w, cpu.h, cpu.px.len()), "{working:?}");
+        // (the floor is above the other tests': a software rasterizer's sRGB texture decode is a little
+        // off near black, a few 1e-4 working units, about 0.1 cd/m²)
+        let worst = cpu.px.iter().zip(&gpu).map(|(a, b)| (a - b).abs() - (2e-3 * a.abs() + 1e-3)).fold(f32::MIN, f32::max);
+        assert!(worst <= 0.0, "{working:?}: the GPU differs from the CPU by more than the tolerance ({worst})");
+        // and the stage does something: the same still without it is far off
+        let plain =
+            FramePlan::Layers { width: w as usize, height: h as usize, layers: vec![PlanLayer::new(frame.clone(), Affine::IDENTITY, 1.0, Blend::Normal)] };
+        let (_, _, raw) = c.render_export_prepared(&plain, None).expect("readback");
+        let apart = cpu.px.iter().zip(&raw).map(|(a, b)| (a - b).abs()).fold(0f32, f32::max);
+        assert!(apart > 0.05, "{working:?}: colour management changed nothing ({apart})");
+    }
+}
+
 /// An HDR sequence's monitor frame: the plan in the working space, drawn with the resolve pass's
 /// working → monitor transform, matches the CPU compositing the same plan and converting it
 /// (`OutputTransform::display`, then the sRGB 8-bit encoding), for values from the shadows to far

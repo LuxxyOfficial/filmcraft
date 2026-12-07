@@ -58,14 +58,21 @@ pub fn input_transform(cs: ColorSpace, range: Range, pipe: &ColorPipeline, peak_
 /// frame of display-referred HDR or wide-gamut media (PQ, HLG, BT.2020, P3), into the working
 /// space of `pipe`. The planner asks for a pipeline that is not plain only for an export frame
 /// ([`crate::plan`]'s `hdr_export_frame`), which is read back in the working space, so no
-/// working → monitor transform follows. None for log media (camera-gamut compression) and RGB
+/// working → monitor transform follows. None for log media (camera-gamut compression) and float RGB
 /// frames, which [`decode`] converts on the CPU.
 pub fn gpu_input(project: &Project, item: ItemId, pipe: &ColorPipeline, cs: ColorSpace, frame: &VideoFrame) -> Option<Arc<InputTransform>> {
-    if !matches!(frame.data, filmcraft_frame::PixelData::Yuv8 { .. } | filmcraft_frame::PixelData::Yuv16 { .. }) {
+    use filmcraft_frame::PixelData;
+    // An 8-bit RGB picture (a still): the compositor's sRGB texture has decoded the curve, so only
+    // an sRGB-curve source qualifies; the matrix, tone mapping and desaturation run in the shader.
+    let rgb8 = matches!(frame.data, PixelData::Rgba8(_));
+    if !rgb8 && !matches!(frame.data, PixelData::Yuv8 { .. } | PixelData::Yuv16 { .. }) {
         return None;
     }
-    let t = input_transform(cs, frame.color.range, pipe, source_peak_nits(project, item));
-    t.gpu_params().map(|_| t)
+    // RGB stills carry full-range code values (see `decode`)
+    let range = if rgb8 { Range::Full } else { frame.color.range };
+    let t = input_transform(cs, range, pipe, source_peak_nits(project, item));
+    let params = t.gpu_params()?;
+    (!rgb8 || params.curve == filmcraft_color::GpuCurve::Sdr).then_some(t)
 }
 
 /// Decode a frame of `item` (box-decimated by `n`) into the working space of `pipe`.

@@ -132,6 +132,14 @@ fn managed(rgb: vec3<f32>) -> vec3<f32> {
     if curve == 0u { c = srgb_to_linear(v); }
     if curve == 2u { c = vec3(pq1(v.r), pq1(v.g), pq1(v.b)) * (10000.0 / white); }
     if curve == 3u { c = hlg_inv(v); }
+    return managed_linear(c);
+}
+
+// The stages after the curve (HLG OOTF, gamut matrix, tone mapping, desaturation) on linear light:
+// what an 8-bit RGB picture needs, its sRGB texture having decoded the curve already.
+fn managed_linear(lin: vec3<f32>) -> vec3<f32> {
+    let white = u.q0.w;
+    var c = lin;
     if u.q0.z > 0.0 {
         let ys = max(dot(u.q1.xyz, c), 0.0);
         var g = 0.0;
@@ -174,7 +182,9 @@ fn sample(p: vec2<f32>) -> vec4<f32> {
     if kind == 0u {
         // rgba8 sRGB texture: loads are already linear, straight alpha
         let c = load4(tex0, p);
-        return vec4(c.rgb * c.a, c.a);
+        var rgb = c.rgb;
+        if u.q0.x > 0.5 { rgb = managed_linear(rgb); }
+        return vec4(rgb * c.a, c.a);
     }
     if kind == 1u {
         return load4(tex0, p);

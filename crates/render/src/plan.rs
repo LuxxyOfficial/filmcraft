@@ -668,6 +668,7 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
         let input = if crate::colorman::needs_management(pipe, cs, &frame) { crate::colorman::gpu_input(project, item.item, pipe, cs, &frame) } else { None };
         let plain = (input.is_some() || !crate::colorman::needs_management(pipe, cs, &frame))
             && crate::media_interpolation(item, t, &src, seq.settings.frame_rate).is_none();
+        let mut no_effect = false;
         if plain && !chain.is_empty() {
             // GPU effect stage: the working image the CPU would decode (`base_layer`), the
             // effects evaluated for it, placed as `item_layer` places it
@@ -689,19 +690,35 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
                 frame_rate: seq.settings.frame_rate.as_f64(),
                 working: seq.settings.color.working,
             };
-            let ops: Option<Vec<FxOp>> = chain
-                .iter()
-                .map(|e| {
-                    let op = FxOp::eval(e, &cx, lw, lh).filter(FxOp::gpu_ok)?;
-                    // limited to its masks, as `mask::apply_effect` does on the CPU
-                    let op = match crate::mask::MaskCover::new(&e.masks, cx.t, cx.mask_scale, lw, lh) {
-                        Some(cov) => FxOp::Masked(Box::new(op), Arc::new(cov)),
-                        None => op,
-                    };
-                    Some(op).filter(FxOp::gpu_ok)
-                })
-                .collect();
-            if let Some(ops) = ops {
+            // An effect that cannot change the picture is left out: a mask whose opacity is 0 covers
+            // nothing, and one that covers everything is no mask. (A clip keeps such an effect on
+            // for its few seconds of use; the rest of the clip must not pay for it.)
+            let mut ops: Option<Vec<FxOp>> = Some(Vec::new());
+            for e in &chain {
+                let Some(op) = FxOp::eval(e, &cx, lw, lh).filter(FxOp::gpu_ok) else {
+                    ops = None;
+                    break;
+                };
+                // limited to its masks, as `mask::apply_effect` does on the CPU
+                let op = match crate::mask::MaskCover::new(&e.masks, cx.t, cx.mask_scale, lw, lh) {
+                    Some(cov) => match cov.constant() {
+                        Some(c) if c <= 0.0 => continue,
+                        Some(c) if c >= 1.0 => op,
+                        _ => FxOp::Masked(Box::new(op), Arc::new(cov)),
+                    },
+                    None => op,
+                };
+                if !op.gpu_ok() {
+                    ops = None;
+                    break;
+                }
+                if let Some(v) = ops.as_mut() {
+                    v.push(op);
+                }
+            }
+            // every effect left out: the clip is drawn as if it had none
+            no_effect = ops.as_ref().is_some_and(Vec::is_empty);
+            if let Some(ops) = ops.filter(|o| !o.is_empty()) {
                 let m = Affine::scale(opts.scale as f64, opts.scale as f64)
                     .then_apply(&motion)
                     .then_apply(&Affine::scale(1.0 / px_scale as f64, 1.0 / px_scale as f64));
@@ -709,7 +726,8 @@ fn push_item(sc: Scene, item: &TrackItem, extra_opacity: f32, blend: Option<Blen
                 out.push(PlanLayer { frame, matrix: m, opacity: op * extra_opacity, blend: bl, fx: Some(Arc::new(fx)), input });
                 return;
             }
-        } else if plain {
+        }
+        if plain && (chain.is_empty() || no_effect) {
             // Draft playback at reduced resolution: hand over planes box-filtered to the size
             // drawn instead of the full picture (a quarter at 1/2, a sixteenth at 1/4 of the
             // upload and sampling). The mean is taken over Y'CbCr codes, not linear light as

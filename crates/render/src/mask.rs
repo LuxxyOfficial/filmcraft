@@ -191,6 +191,16 @@ impl MaskCover {
         MaskCover { masks: Vec::new(), size, raster }
     }
 
+    /// The coverage when it is the same everywhere: every active mask has opacity 0, so each adds
+    /// nothing whatever its shape. 0 means the effect changes nothing, 1 that it applies in full.
+    pub fn constant(&self) -> Option<f32> {
+        let mut active = self.masks.iter().filter(|m| m.mode != MaskMode::None).peekable();
+        let first = active.peek()?.mode.start();
+        active
+            .all(|m| m.opacity <= 0.0)
+            .then(|| self.masks.iter().filter(|m| m.mode != MaskMode::None).fold(first, |a, m| m.mode.combine(a, 0.0).clamp(0.0, 1.0)))
+    }
+
     /// No coverage at all (the effect would not apply).
     pub fn is_empty(&self) -> bool {
         self.masks.is_empty() && self.raster.get().is_none_or(Vec::is_empty)

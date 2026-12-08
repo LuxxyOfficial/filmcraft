@@ -446,6 +446,40 @@ fn hdr_sequence_export_frames_are_planned_for_the_gpu() {
     assert!(!plan::is_cpu_frame(&p, seq, Tick::ZERO, export, caps), "brightness and contrast run on the GPU for HDR");
 }
 
+/// A blur left on a clip with its mask at 0 % opacity changes nothing, so the plan leaves it out
+/// and the clip is drawn without the effect stage; at 100 % the stage is there.
+#[test]
+fn an_effect_whose_mask_has_no_opacity_costs_nothing() {
+    use filmcraft_color::{ColorInfo, ColorPipeline, Matrix, Primaries, Range, Transfer, WorkingSpace};
+    let color = ColorInfo { matrix: Matrix::Bt2020Ncl, transfer: Transfer::Pq, primaries: Primaries::Bt2020, range: Range::Limited };
+    let frame = Arc::new(VideoFrame { color, ..(*camera(W, H)).clone() });
+    let blurred = Spec { effect: Some("gaussian_blur"), mask: Some(([48.0, 27.0, 20.0, 12.0], 4.0)), ..Spec::new(frame) };
+    let (mut p, seq, map) = scene(&[blurred]);
+    p.sequence_mut(seq).expect("sequence").settings.color = ColorPipeline { working: WorkingSpace::Rec2100Pq, ..ColorPipeline::REC709 };
+    let opts = RenderOptions { working_output: true, ..Default::default() };
+    let stage = |p: &Project| {
+        let plan = plan::plan_frame(p, seq, Tick::ZERO, opts, plan::DeviceCaps::ALL, &map);
+        let plan::FramePlan::Layers { layers, .. } = &plan else { panic!("not a layer plan") };
+        layers[0].fx.is_some()
+    };
+    assert!(stage(&p), "the blur with a visible mask has no effect stage");
+    let set_opacity = |p: &mut Project, v: f64| {
+        let clip = p.sequence_mut(seq).and_then(|s| s.video_tracks[0].items.first_mut()).expect("clip");
+        let e = clip.effects.last_mut().expect("effect");
+        e.masks[0].opacity.value = ParamValue::Float(v);
+    };
+    set_opacity(&mut p, 0.0);
+    assert!(!stage(&p), "a mask at 0 % opacity still runs the effect stage");
+    // and what is drawn is the clip as it was, not an effect
+    let plan = plan::plan_frame(&p, seq, Tick::ZERO, opts, plan::DeviceCaps::ALL, &map);
+    let reference = render_sequence(&p, seq, Tick::ZERO, opts, &map);
+    let got = plan::execute_cpu(&plan);
+    let worst = got.px.iter().zip(&reference.px).map(|(a, b)| (a - b).abs() / b.abs().max(1.0)).fold(0f32, f32::max);
+    assert!(worst < 1e-4, "the plan differs from the reference by {worst} (relative)");
+    set_opacity(&mut p, 100.0);
+    assert!(stage(&p), "the blur with a visible mask lost its effect stage");
+}
+
 /// A censoring blur limited to a mask, on HDR footage in an HDR sequence: the frame is planned for
 /// the GPU (as an export frame, and as a monitor frame whose compositor converts to the display),
 /// the plan renders what the reference renderer does, and the blur is really limited to the mask.

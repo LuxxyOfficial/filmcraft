@@ -239,6 +239,8 @@ pub struct Exporter {
     /// Steps that rendered a batch alongside the encoding of the previous one.
     overlapped_steps: u64,
     brand: Brand,
+    /// Bytes of encoded video and audio handed to the muxer so far (decides about faststart).
+    media_bytes: u64,
     venc: Box<dyn VideoEncoder>,
     aenc: Option<Box<dyn AudioEncoder>>,
     audio: Option<AudioOut>,
@@ -269,6 +271,14 @@ pub struct Exporter {
     window: (i64, std::time::Duration, i64),
     /// Process-wide counters when the export began, so its log line reports this export only.
     start: RunStart,
+}
+
+/// Above this many bytes of media, the MP4 is not rewritten to put its metadata first.
+const FASTSTART_LIMIT: u64 = 8 << 30;
+
+/// Whether an MP4 of `media_bytes` keeps its metadata at the end rather than being relocated.
+pub(crate) fn skip_faststart(media_bytes: u64) -> bool {
+    media_bytes > FASTSTART_LIMIT
 }
 
 /// Whether [`Exporter`] handles a format.
@@ -417,6 +427,7 @@ impl Exporter {
             ahead: None,
             overlapped_steps: 0,
             brand,
+            media_bytes: 0,
             venc,
             aenc,
             audio,
@@ -508,6 +519,7 @@ impl Exporter {
         match self.aenc.as_mut() {
             Some(a) => {
                 for au in a.encode(&buf)? {
+                    self.media_bytes += au.len() as u64;
                     mux.write_sample(at, WriteSample { data: &au, duration: a.frame_size(), composition_offset: 0, is_sync: true })
                         .map_err(|e| ExportError::Io(e.to_string()))?;
                 }
@@ -529,6 +541,7 @@ impl Exporter {
         }
         let mux = self.mux.as_mut().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
         for p in packets {
+            self.media_bytes += p.data.len() as u64;
             mux.write_sample(self.vt, WriteSample { data: &p.data, duration: p.duration, composition_offset: p.composition_offset, is_sync: p.key })
                 .map_err(|e| ExportError::Io(e.to_string()))?;
         }
@@ -651,7 +664,19 @@ impl Exporter {
                 let mux = self.mux.take().ok_or_else(|| ExportError::Encode("internal: the container writer was not created".into()))?;
                 // Upload services and progressive players need the MP4 metadata before media.
                 // The muxer relocates data in bounded chunks and adjusts every sample offset.
-                let w = if self.brand == Brand::Mp4 { mux.finish_faststart() } else { mux.finish() }.map_err(|e| ExportError::Io(e.to_string()))?;
+                // Moving tens of gigabytes takes as long as writing them did (a 59 GB file: 34 minutes after
+                // the bar reached 100%), so a very large file keeps its metadata at the end.
+                let faststart = self.brand == Brand::Mp4 && !skip_faststart(self.media_bytes);
+                if self.brand == Brand::Mp4 && !faststart {
+                    log::info!(
+                        "MP4 is {:.1} GB: leaving the metadata at the end of the file instead of moving the media (faststart skipped)",
+                        self.media_bytes as f64 / 1e9
+                    );
+                }
+                if faststart {
+                    progress.set_status("Finishing the file");
+                }
+                let w = if faststart { mux.finish_faststart() } else { mux.finish() }.map_err(|e| ExportError::Io(e.to_string()))?;
                 (w.finish(&self.settings)?, Vec::new())
             }
         };
@@ -879,6 +904,13 @@ mod tests {
     use super::*;
 
     const MIB: u64 = 1 << 20;
+
+    #[test]
+    fn a_very_large_mp4_is_not_relocated_but_a_small_one_is() {
+        assert!(!skip_faststart(100 * MIB));
+        assert!(skip_faststart(59 << 30));
+        assert!(skip_faststart(FASTSTART_LIMIT + 1) && !skip_faststart(FASTSTART_LIMIT));
+    }
 
     /// A factory that answers as it is told, so the walk can be exercised without a driver.
     fn factory(answer: fn(Format, u32, u32, FrameRate, &ExportSettings) -> Option<Result<Box<dyn VideoEncoder>>>) -> EncoderFactory {
